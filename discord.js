@@ -1,5 +1,5 @@
-const { Client, GatewayIntentBits, Message, ChannelSelectMenuBuilder, ChannelType, ActionRowBuilder, EmbedBuilder, messageLink } = require('discord.js');
-const WebSocket = require('ws');
+const { Client, GatewayIntentBits, Message, ChannelSelectMenuBuilder, ChannelType, ActionRowBuilder, EmbedBuilder, ButtonBuilder, ButtonStyle, messageLink } = require('discord.js');
+const WebSocket = require(`ws`);
 const fs = require(`fs`);
 const { spawn } = require(`child_process`);
 const path = require(`path`);
@@ -12,6 +12,10 @@ const sharp = require(`sharp`);
 const archiver = require(`archiver`);
 const archive2 = require(`yauzl`);
 const { finished } = require(`stream/promises`);
+const { features } = require(`process`);
+const crypto = require(`crypto`);
+// const toml = require(`@iarna/toml`);
+// const yaml = require(`js-yaml`);
 require(`dotenv`).config();
 
 const defaultChatSyncConfig = {
@@ -51,6 +55,7 @@ const defaultPanelConfig = {
     panelHelpChannelId: "",
     panelHelpMessageId: "",
     panelAccessRoleId: "",
+    panelOwnerId: "",
     panelConsoleMaxChars: "1024",
     panelServerDirectory: "",
     panelServerStartCmd: "java -jar server.jar nogui",
@@ -67,6 +72,8 @@ const defaultPanelConfig = {
     panelWebPort: "8080",
     panelWebPassword: "password",
     panelChatSyncCacheChannelId: "",
+    panelWebAddressToShow: "",
+    panelUploadMaxSizeMB: "512"
 };
 
 const capabilities = [
@@ -125,7 +132,8 @@ let fileMenuState = {
     currentDir: "",
     selectedFile: "",
     pendingConfirm: null,
-    isShowingPopup: false
+    isShowingPopup: false,
+    pendingDownload: null
 };
 let playerMenuState = {
     action: null,
@@ -190,11 +198,27 @@ async function panelTick() {
     }
 }
 
+function checkPanelAccess(msg) {
+    if (!msg?.guild || !msg.guildId || !msg.member) return false;
+
+    if (!panelConfig.panelGuildId ||
+        msg.guildId !== panelConfig.panelGuildId) {
+        return false;
+    }
+
+    if (msg.guild.ownerId === msg.author.id) return true;
+
+    return (
+        msg.member.permissions.has(`Administrator`) ||
+        msg.member.permissions.has(`ManageGuild`)
+    );
+}
+
 function safeCodeBlock(text, maxLength = 4000, language = ``) {
     if (!text) return `\`\`\`${language}\n(Empty)\n\`\`\``;
     let safeText = text;
     if (safeText.length > maxLength) {
-        safeText = safeText.substring(0, maxLength - 15) + "\n...[TRUNCATED]";
+        safeText = safeText.substring(0, maxLength - 15) + `\n...[TRUNCATED]`;
     }
     return `\`\`\`${language}\n${safeText}\n\`\`\``;
 }
@@ -224,7 +248,7 @@ async function sendNotification(channelId, message) {
             msg.delete().catch(() => {});
         }, 1000);
     } catch (err) {
-        console.error("Failed to send notification:", err);
+        console.error(`Failed to send notification:`, err);
     }
 }
 
@@ -247,7 +271,7 @@ function readConfigs() {
             fs.writeFileSync(panelConfigPath, JSON.stringify(panelConfig, null, 2));
         }
     } catch (err) {
-        console.error("Error loading configs:", err);
+        console.error(`Error loading configs:`, err);
     }
 }
 
@@ -273,11 +297,11 @@ function startServer() {
     canAcceptCommands = true;
     isStopping = false;
     serverStartTime = Date.now();
-    currentState = "Starting";
+    currentState = `Starting`;
     hasBeenOnline = false;
 
     if (!panelConfig.panelServerDirectory) {
-        return " Server directory is not configured";
+        return `Server directory is not configured`;
     }
 
     readConfigs();
@@ -299,8 +323,8 @@ function startServer() {
             if (!line.trim()) continue;
             console.log(line);
                 
-            if (line.includes("Done (") || line.toLowerCase().includes("for help, type")) {
-                currentState = "Online";
+            if (line.includes(`Done (`) || line.toLowerCase().includes(`for help, type`)) {
+                currentState = `Online`;
 
                 if (serverStartTime === null) {
                     serverStartTime = Date.now();
@@ -339,7 +363,7 @@ function startServer() {
         const isCleanStop = (code === 0 || signal === `SIGTERM` || signal === `SIGINT` || signal === `SIGKILL`);
 
         if (isCleanStop) {
-            currentState = "Offline";
+            currentState = `Offline`;
             if (signal) {
                 handleConsoleUpdate(panelLog(`WARN`, `Server stopped with signal ${signal}`));
             } else {
@@ -356,7 +380,7 @@ function startServer() {
             return;
         }
 
-        currentState = "Crashed";
+        currentState = `Crashed`;
         handleConsoleUpdate(panelLog(`ERROR`, `Server crashed with code ${code} and signal ${signal}.`));
         sendNotification(panelConfig.panelConsoleChannelId, `Server crashed! code ${code}`)
 
@@ -373,7 +397,7 @@ function startServer() {
                 handleConsoleUpdate(panelLog(`WARN`, `Attempting crash recovery... (${remainingRecoveryAttempts} attempts left)`));
                 
                 setTimeout(() => {
-                    if (currentState === "Crashed") currentState = "Starting";
+                    if (currentState === `Crashed`) currentState = `Starting`;
                     startServer();
                 }, delayMs);
             } else {
@@ -390,8 +414,8 @@ let killTimer = null;
 let isStopping = false;
 
 function stopServer() {
-    if (!mcProcess) return "Server is not running.";
-    if (isStopping) return "Server is already stopping.";
+    if (!mcProcess) return `Server is not running.`;
+    if (isStopping) return `Server is already stopping.`;
 
     canAcceptCommands = false;
     
@@ -399,7 +423,7 @@ function stopServer() {
 
     const proc = mcProcess;
     const pid = proc.pid;
-    const stopCmd = panelConfig.panelServerStopCmd || "stop";
+    const stopCmd = panelConfig.panelServerStopCmd || `stop`;
 
     clearTimeout(stopTimer);
     clearTimeout(killTimer);
@@ -450,11 +474,11 @@ function stopServer() {
         }, sigtermTimeout * 1000);
     }
 
-    return "Stopping server...";
+    return `Stopping server...`;
 }
 
 function killServer() {
-    if (!mcProcess) return "Server is not running.";
+    if (!mcProcess) return `Server is not running.`;
 
     canAcceptCommands = false;
     
@@ -473,7 +497,7 @@ function killServer() {
         try { mcProcess.kill(`SIGKILL`); } catch (e) {}
     }
     
-    return "Killed server and its child processes.";
+    return `Killed server and its child processes.`;
 }
 
 function colorizeMinecraftLine(line) {
@@ -520,7 +544,7 @@ async function sendDiscordConsole() {
         }
 
         if (consoleLines.length === 0) {
-            text = "```ansi\n[PANEL:INFO] Waiting for logs...\n```";
+            text = `\`\`\`ansi\n[PANEL:INFO] Waiting for logs...\n\`\`\``;
         }
 
         if (text === lastSentConsoleString) {
@@ -545,32 +569,13 @@ async function sendDiscordConsole() {
         savePanelConfig();
         
     } catch (err) {
-        console.error("Console update failed:", err);
+        console.error(`Console update failed:`, err);
         if (err.code === 10008 || err.status === 429) { 
-            panelConfig.panelConsoleMessageId = ""; 
+            panelConfig.panelConsoleMessageId = ``; 
             savePanelConfig();
         }
     } finally {
         isSendingConsoleMessage = false; 
-    }
-}
-
-async function getHardwareStats() {
-    try {
-        const cpuLoad = await si.currentLoad();
-        const mem = await si.mem();
-
-        const cpuPercent = cpuLoad.currentLoad.toFixed(1);
-        const memUsed = ((mem.total - mem.available) / 1e9).toFixed(1);
-        const memTotal = (mem.total / 1e9).toFixed(1);
-
-        const cpuColor = cpuPercent > 90 ? `\u001b[31m` : cpuPercent > 70 ? `\u001b[33m` : `\u001b[32m`;
-        const memPercent = ((mem.total - mem.available) / mem.total) * 100;
-        const ramColor = memPercent > 90 ? `\u001b[31m` : memPercent > 70 ? `\u001b[33m` : `\u001b[32m`;
-
-       return `${cpuColor}CPU: ${cpuPercent}%\u001b[0m | ${ramColor}RAM: ${memUsed}/${memTotal}GB\u001b[0m`;
-    } catch (err) {
-        return "Performance stats unavailable.";
     }
 }
 
@@ -597,43 +602,43 @@ async function updateDashboard() {
         let status = { online: false };
 
         if (mcProcess) {
-            status = await pingServer("127.0.0.1", 25565);
+            status = await pingServer(`127.0.0.1`, 25565);
 
             if (status.online) {
-                currentState = "Online";
+                currentState = `Online`;
                 hasBeenOnline = true;
 
                 if (serverStartTime === null) {
                     serverStartTime = Date.now();
                 }
             } else if (hasBeenOnline) {
-                currentState = "Disconnected";
+                currentState = `Disconnected`;
             }
         }
 
         let statusColor = 0xff0000;
-        let stateDisplay = "";
+        let stateDisplay = ``;
 
-        if (currentState === "Online") {
+        if (currentState === `Online`) {
             statusColor = 0x00cc66;
-            stateDisplay = "\u001b[32m[ ONLINE ]\u001b[0m";
-        } else if (currentState === "Starting") {
+            stateDisplay = `\u001b[32m[ ONLINE ]\u001b[0m`;
+        } else if (currentState === `Starting`) {
             statusColor = 0xffcc00;
-            stateDisplay = "\u001b[33m[ STARTING ]\u001b[0m";
-        } else if (currentState === "Disconnected") {
+            stateDisplay = `\u001b[33m[ STARTING ]\u001b[0m`;
+        } else if (currentState === `Disconnected`) {
             statusColor = 0xffcc00;
-            stateDisplay = "\u001b[33m[ DISCONNECTED ]\u001b[0m";
-        } else if (currentState === "Crashed") {
+            stateDisplay = `\u001b[33m[ DISCONNECTED ]\u001b[0m`;
+        } else if (currentState === `Crashed`) {
             statusColor = 0xff0000;
-            stateDisplay = "\u001b[31m[ CRASHED ]\u001b[0m";
+            stateDisplay = `\u001b[31m[ CRASHED ]\u001b[0m`;
         } else {
-            stateDisplay = "\u001b[31m[ OFFLINE ]\u001b[0m";
+            stateDisplay = `\u001b[31m[ OFFLINE ]\u001b[0m`;
         }
 
         let text = `${stateDisplay}\n`;
 
         if (mcProcess) {
-            let uptimeString = "Starting...";
+            let uptimeString = `Starting...`;
 
             if (serverStartTime !== null) {
                 const uptimeMs = Date.now() - serverStartTime;
@@ -654,20 +659,20 @@ async function updateDashboard() {
             if (status.online) {
                 const players = status.players || {};
 
-                const playerCount = players.online ?? "?";
-                const maxPlayers = players.max ?? "?";
+                const playerCount = players.online ?? `?`;
+                const maxPlayers = players.max ?? `?`;
 
-                const motdFormatted = String(status.motd || "N/A")
-                    .replace(/§./g, "");
+                const motdFormatted = String(status.motd || `N/A`)
+                    .replace(/§./g, ``);
 
-                let playerListText = "Names unavailable";
+                let playerListText = `Names unavailable`;
 
                 if (Array.isArray(players.sample) && players.sample.length > 0) {
                     playerListText = players.sample
                         .map(p => p.name)
-                        .join(", ");
+                        .join(`, `);
                 } else if (players.online === 0) {
-                    playerListText = "Not available";
+                    playerListText = `Not available`;
                 }
 
                 text +=
@@ -690,7 +695,7 @@ async function updateDashboard() {
 
         const embed = new EmbedBuilder()
             .setColor(statusColor)
-            .setDescription(safeCodeBlock(text, 3900, "ansi"));
+            .setDescription(safeCodeBlock(text, 3900, `ansi`));
 
         let msg = null;
 
@@ -715,9 +720,28 @@ async function updateDashboard() {
         lastDashboardString = text;
 
     } catch (err) {
-        console.error("[Dashboard] Update failed:", err);
+        console.error(`[Dashboard] Update failed:`, err);
     } finally {
         isUpdatingDashboard = false;
+    }
+}
+
+async function getHardwareStats() {
+    try {
+        const cpuLoad = await si.currentLoad();
+        const mem = await si.mem();
+
+        const cpuPercent = cpuLoad.currentLoad.toFixed(1);
+        const memUsed = ((mem.total - mem.available) / 1e9).toFixed(1);
+        const memTotal = (mem.total / 1e9).toFixed(1);
+
+        const cpuColor = cpuPercent > 90 ? `\u001b[31m` : cpuPercent > 70 ? `\u001b[33m` : `\u001b[32m`;
+        const memPercent = ((mem.total - mem.available) / mem.total) * 100;
+        const ramColor = memPercent > 90 ? `\u001b[31m` : memPercent > 70 ? `\u001b[33m` : `\u001b[32m`;
+
+       return `${cpuColor}CPU: ${cpuPercent}%\u001b[0m | ${ramColor}RAM: ${memUsed}/${memTotal}GB\u001b[0m`;
+    } catch (err) {
+        return `Performance stats unavailable.`;
     }
 }
 
@@ -745,11 +769,11 @@ function loadBackupRules() {
     if (!fs.existsSync(rulesDir)) {
         fs.mkdirSync(rulesDir, { recursive: true });
         const defaultRule = {
-            exclude: [""],
-            destination: "./backups",
+            exclude: [``],
+            destination: `./backups`,
             maxBackups: 5
         };
-        fs.writeFileSync(path.join(rulesDir, "full-server.json"), JSON.stringify(defaultRule, null, 2));
+        fs.writeFileSync(path.join(rulesDir, `full-server.json`), JSON.stringify(defaultRule, null, 2));
     }
 
     const files = fs.readdirSync(rulesDir).filter(f => f.endsWith(`.json`));
@@ -761,7 +785,7 @@ function loadBackupRules() {
             const id = path.basename(file, `.json`);
             rules.push({
                 id: id,
-                name: id.replace(/_/g, ' '),
+                name: id.replace(/_/g, ` `),
                 exclude: data.exclude || [],
                 destination: data.destination || `./backups`,
                 maxBackups: data.maxBackups ?? 5
@@ -952,22 +976,22 @@ function isPathInside(root, target) {
 async function createBackup(ruleId, progressMessage = null) {
     let progressUpdater = null;
     if (isBackingUp) {
-        return "A backup is already in progress.";
+        return `A backup is already in progress.`;
     }
 
     if (isRestoringPlayerData) {
-        return "Player data is restoring.";
+        return `Player data is restoring.`;
     }
 
     const rules = loadBackupRules();
     const rule = rules.find(r => r.id === ruleId);
 
     if (!rule) {
-        return "Backup rule not found.";
+        return `Backup rule not found.`;
     }
 
     if (!panelConfig.panelServerDirectory) {
-        return "Server directory is not configured.";
+        return `Server directory is not configured.`;
     }
 
     isBackingUp = true;
@@ -986,7 +1010,7 @@ async function createBackup(ruleId, progressMessage = null) {
         const serverStats = await fs.promises.stat(serverDir);
 
         if (!serverStats.isDirectory()) {
-            throw new Error("Server directory is not a directory.");
+            throw new Error(`Server directory is not a directory.`);
         }
 
         const destination = String(
@@ -1029,7 +1053,7 @@ async function createBackup(ruleId, progressMessage = null) {
 
         if (mcProcess) {
             if (!mcProcess.stdin || mcProcess.stdin.destroyed) {
-                throw new Error("Minecraft console input is unavailable.");
+                throw new Error(`Minecraft console input is unavailable.`);
             }
 
             mcProcess.stdin.write(`save-all flush\n`);
@@ -1174,7 +1198,7 @@ async function createBackup(ruleId, progressMessage = null) {
             }
 
         } catch (err) {
-            console.error("Backup retention cleanup failed:", err);
+            console.error(`Backup retention cleanup failed:`, err);
         }
 
         handleConsoleUpdate(
@@ -1232,7 +1256,7 @@ async function initBackupMenu() {
         panelConfig.panelBackupsMessageId = newMsg.id;
         savePanelConfig();
     } catch (err) {
-        console.error("Failed to send backup menu:", err);
+        console.error(`Failed to send backup menu:`, err);
     }
 }
 
@@ -1283,6 +1307,159 @@ async function refreshFileMenu() {
     }
 }
 
+// function detectConfigFormat(fileName) {
+//     const lower = fileName.toLowerCase();
+//     if (lower.endsWith(`.json`)) return `json`;
+//     if (lower.endswith(`.toml`)) return `toml`;
+//     if (lower.endsWith(`.yml`) || lower.endswith(`.yaml`)) return `yaml`;
+//     if (lower.endswith(`.properties`) || lower.endswith(`.conf`) || lower.endswith(`.cfg`)) return properties;
+//     return text;
+// }
+
+// function flattenObject(obj, prefix = [], out = []) {
+//     for (const [k, v] of Object.entries(obj)) {
+//         const path = [...prefix, k];
+//         if (v && typeof v === `object` && !Array.isArray(v)) {
+//             flattenObject(v, path, out);
+//         } else if (Array.isArray(v)) {
+//             v.forEach((item, i) => {
+//                 if (item && typeof item === `object`) {
+//                     flattenObject(item, [...path, `[${i}]`], out);
+//                 } else {
+//                     out.push({path: [...path, `[${i}]`], value: item});
+//                 }
+//             });
+//         } else {
+//             out.push({path, value: v});
+//         }
+//     }
+//     return out;
+// }
+
+// function pathToKey(path) {
+//     return path.reduce((acc, seg, i) => {
+//         if (i === 0) return seg;
+//         if (seg.startsWith(`[`)) return acc+seg;
+//         return acc + `.` + seg;
+//     }, ``);
+// }
+
+// function parseConfigFile(fileName, content) {
+//     const format = detectConfigFormat(fileName);
+//     if (format === `json`) {
+//         const data = JSON.parse(content);
+//         return flattenObject(data).map(e => ({
+//             key: pathToKey(e.path),
+//             value: e.value,
+//             path: e.path,
+//             rawValue: JSON.stringify(e.value)
+//         }));
+//     }
+//     if (format === `toml`) {
+//         const data = toml.parse(content);
+//         return flattenObject(data || {}).map(e => ({
+//             key: pathToKey(e.path),
+//             value: e.value,
+//             path: e.path,
+//             rawValue: JSON.stringify(e.value)
+//         }));
+//     }
+
+//     if (format === `yaml`) {
+//         const data = yaml.load(content);
+//         return flattenObject(data || {}).map(e => ({
+//             key: pathToKey(e.path),
+//             value: e.value,
+//             path: e.path,
+//             rawValue: JSON.stringify(e.value)
+//         }));
+//     }
+
+//     if (format === `properties`) {
+//         const entries = [];
+//         content.split(/\r?\n/).forEach((line) => {
+//             const sep = line.search(/[=:]/);
+//             if (sep === -1) return;
+//             if (line.trim().startsWith(`#`) || line.trim().startsWith(`!`)) return;
+//             const key = line.slice(0, sep).trim();
+//             const value = line.slice(sep+1).trim();
+//             if (!key) return;
+//             entries.push({key, value, rawValue: value});
+//         });
+//         return entries;
+//     }
+//     return [{key: `(whole file)`, value: content, rawValue: content}];
+// }
+
+// function writeValueToFile(format, originalText, keyPath, newValue) {
+//     if (format === `properties`) {
+//         const lines = originalText.split(/\r?\n/);
+//         const keyStr = pathToKey(keyPath);
+//         for (let i=0; i<lines.length; i++) {
+//             const line = lines[i];
+//             if (line.trim().startsWith(`#`) || line.trim().startsWith(`!`)) continue;
+//             const sep = line.search(/[=:]/);
+//             if (sep === -1) continue;
+//             const k = line.slice(0, sep).trim();
+//             if (k === keyStr) {
+//                 lines[i] = `${String(newValue)}`;
+//                 return lines.join(`\n`);
+//             }
+//         }
+//         throw new Error(`Key not found: ${keyStr}`);
+//     }
+
+//     if (format === `toml`) {
+//         const lines = originalText.split(/\r?\n/);
+//         const targetSection = keyPath.slice(0, -1).join(`.`);
+//         const targetKey = keyPath[keyPath.length, -1];
+//         let currentSection = ``;
+
+//         for (let i = 0; 1 < lines.length; i++) {
+//             const line = lines[i];
+//             const sectionMatch = line.match(/^\s*\[([^\]]+)\]/);
+//             if (sectionMatch) {
+//                 currentSection = sectionMatch[1].trim();
+//                 continue;
+//             }
+//             if (currentSection !== targetSection) continue;
+
+//             const kvMatch = line.match(/^(\s*)([A-Za-z0-9_\-]+)\s*=\s*(.+)$/);
+//             if (!kvMatch) continue;
+//             if (kvMatch[2] !== targetKey) continue;
+
+//             const serialized = serializeTomlValue(newValue);
+//             lines[i] = `${kvMatch[1]}${targetKey} = ${serialized}`;
+//             return lines.join(`\n`);
+//         }
+//         throw new Error(`Key not found in toml: ${pathToKey(keyPath)}`);
+//     }
+
+//     if (format === `yaml`) {
+//         const lines = originalText.split(/\r?\n/);
+//         const targetIndent = keyPath.length - 1 * 2
+//         let depth = -1;
+//         let foundPath = [];
+
+//         for (let i=0; i<lines.length; i++) {
+//             const line = lines[i];
+//             if (!line.trim() || line.trim().startsWith(`#`)) continue;
+//             const indent = line.match(/^\s*/)[0].length;
+//             const depth = Math.floor(indent/2);
+//             const kvMatch = line.match(/^(\s*)([^:]+):\s*(.*)$/);
+//             if (!kvMatch) continue;
+//         }
+//         throw new Error(`yaml will be reserialized for editing`);
+//     }
+
+//     if (format === `json`) {
+//         const data = JSON.parse(originalText);
+//         setDeepValue(data, keyPath, newValue);
+//         return JSON.stringify(data, null, 2);
+//     }
+//     throw new Error(`Format "${format}" cannot be edited`)
+// }
+
 function loadFiles() {
     const serverDir = path.resolve(__dirname, panelConfig.panelServerDirectory);
     const targetDir = path.join(serverDir, fileMenuState.currentDir);
@@ -1299,7 +1476,7 @@ function loadFiles() {
         });
     } catch (e) {
         fileMenuState.files = [];
-        fileMenuState.currentDir = "";
+        fileMenuState.currentDir = ``;
     }
 }
 
@@ -1324,20 +1501,19 @@ async function initFileMenu() {
         panelConfig.panelFilesMessageId = newMsg.id;
         savePanelConfig();
     } catch (err) {
-        console.error("Failed to send file menu message:", err);
+        console.error(`Failed to send file menu message:`, err);
     }
 }
 
 function renderFileMenu() {
     let prompt = `[ ACTIONS ]\n`;
     
-    if (fileMenuState.currentDir !== "") {
+    if (fileMenuState.currentDir !== ``) {
         prompt += `[B] Go Back\n`;
     }
     prompt += `[D] Delete\n`;
     prompt += `[R] Rename\n`;
-    // prompt += `[S] Size\n`;
-    prompt += `[ FILES ]\n`;
+    prompt += `[U] Upload file\n\n`
     prompt += `Path: /${fileMenuState.currentDir}\n\n`;
     
     if (fileMenuState.files.length === 0) {
@@ -1373,7 +1549,7 @@ function renderActionMenu(actionTitle) {
 }
 
 function renderConfirmMenu(action, item) {
-    let prompt = `[ CONFIRM:${action} ]\n`;
+    let prompt = `[ Confirm: ${action} ]\n`;
     prompt += `-------------------------\n`;
     if (item.isDir) {
         prompt += `This is a directory. Deleting it will also delete ALL files in it.\n\n`
@@ -1382,6 +1558,138 @@ function renderConfirmMenu(action, item) {
     prompt += `[Y/n]`;
     
     return safeCodeBlock(prompt, 3900, `ini`);
+}
+
+const DOWNLOAD_TOKEN_TTL_MS = 10*60*1000;
+const downloadTokens = new Map();
+const downloadTokenMessages = new Map();
+
+function createDownloadToken(fullPath, fileName) {
+    const token = crypto.randomBytes(16).toString('hex');
+    downloadTokens.set(token, {
+        fullPath,
+        fileName,
+        expiresAt: Date.now() + DOWNLOAD_TOKEN_TTL_MS,
+        used: false
+    })
+    return token;
+}
+
+function cleanupDownloadTokens() {
+    const now = Date.now();
+    for (const [token, entry] of downloadTokens) {
+        if (entry.expiresAt <= now) downloadTokens.delete(token);
+    }
+}
+
+setInterval(cleanupDownloadTokens, 60*1000).unref();
+
+function getDownloadBaseUrl() {
+    let base = String(panelConfig.panelWebAddressToShow || ``).trim();
+
+    if (!base) {
+        return `http://your.servers.address:${panelConfig.panelWebPort}`;
+    }
+
+    if (!/^https?:\/\//i.test(base)) {
+        base = `http://${base}`;
+    }
+
+    base = base.replace(/\/+$/, ``);
+
+    try {
+        const parsed = new URL(base);
+
+        if (parsed.protocol === `http:` && !parsed.port) {
+            parsed.port = String(panelConfig.panelWebPort);
+        }
+
+        return parsed.origin;
+    } catch {
+        return base;
+    }
+}
+
+function renderFileOperationConfirm(filename) {
+    // const format = detectConfigFormat(filename);
+    // const canEdit = format !== `text`;
+
+    let prompt = `[ Choose operation ]\n`
+    prompt += `------------------------\n`
+    prompt += `File: ${filename}\n`
+    prompt += `Path: /${fileMenuState.currentDir}${filename}\n\n`
+    prompt += `[D] Download\n`;
+    // if (canEdit) prompt += `[E] Edit file (${format})`;
+    prompt += `[Q] Back`;
+
+    return safeCodeBlock(prompt, 3900, `ini`);
+}
+
+const UPLOAD_TOKEN_TTL_MS = 10*60*1000
+const UPLOAD_MAX_BYTES = () => (parseInt(panelConfig.panelUploadMaxSizeMB) || 512)*1024*1024
+
+const uploadTokens = new Map();
+const uploadTokenMessages = new Map();
+
+function createUploadToken(dir, fileNameHint) {
+    const token = crypto.randomBytes(16).toString('hex');
+    uploadTokens.set(token, {
+        dir,
+        fileNameHint: fileNameHint || null,
+        expiresAt: Date.now() + UPLOAD_TOKEN_TTL_MS,
+        used: false
+    });
+    return token
+}
+
+function cleanupUploadTokens() {
+    const now = Date.now();
+    for (const [token, entry] of uploadTokens) {
+        if (entry.expiresAt <= now) uploadTokens.delete(token);
+    }
+}
+setInterval(cleanupUploadTokens, 60*1000).unref();
+
+async function cleanupStaleLinkMessages() {
+    const channel = client.channels.cache.get(panelConfig.panelFilesChannelId);
+    if (!channel) return;
+
+    let deleted = 0;
+    let lastId = null;
+
+    while (true) {
+        const batch = await channel.messages.fetch({
+            limit: 100,
+            ...new ActionRowBuilder(lastId ? {before: lastId} : {})
+        }).catch(() => null);
+
+        if (!batch || batch.size === 0) break;
+
+        lastId = batch.last().id;
+
+        for (const msg of batch.values()) {
+            if (msg.author.id !== client.user.id) continue;
+            if (msg.components.length !== 1) continue;
+
+            const row = msg.components[0];
+            if (!row.components || row.components.length !== 1) continue;
+
+            const btn = row.components[0];
+            if (btn.style !== ButtonStyle.Link) continue;
+
+            try {
+                await msg.delete();
+                deleted++;
+            } catch(err) {
+                console.warn(`Failed to clean old link message ${msg.id}: ${err.message}`);
+            }
+        }
+        if (batch.size < 100) break;
+    }
+
+    if (deleted > 0) {
+        console.log(`Deleted ${deleted} old link message(s).`)
+    }
 }
 
 
@@ -1525,7 +1833,7 @@ async function getPlayerInventory(player) {
     const filePath = path.join(serverDir, `world`, `playerdata`, `${player.uuid}.dat`);
 
     if (!fs.existsSync(filePath)) {
-        return "Player data not found.";
+        return `Player data not found.`;
     }
 
     try {
@@ -1534,11 +1842,11 @@ async function getPlayerInventory(player) {
         const data = parsedData.parsed.value;
 
         if (!data.Inventory || !data.Inventory.value || !data.Inventory.value.value) {
-            return "Inventory is empty or data is missing.";
+            return `Inventory is empty or data is missing.`;
         }
 
         const inventoryItems = data.Inventory.value.value;
-        let invString = "";
+        let invString = ``;
 
         const sortedItems = inventoryItems.sort((a, b) => {
             const slotA = a.Slot ? a.Slot.value : 0;
@@ -1568,7 +1876,7 @@ async function getPlayerInventory(player) {
 
         console.log(JSON.stringify(inventoryItems[0], null, 2));
 
-        return invString.length > 0 ? invString : "Inventory is empty.";
+        return invString.length > 0 ? invString : `Inventory is empty.`;
 
     } catch (err) {
         return `Error parsing inventory: ${err.message}`;
@@ -1641,7 +1949,7 @@ async function initPlayerMenu() {
         panelConfig.panelPlayersMessageId = newMsg.id;
         savePanelConfig();
     } catch (err) {
-        console.error("Failed to send player menu message:", err);
+        console.error(`Failed to send player menu message:`, err);
     }
 }
 
@@ -1663,18 +1971,6 @@ async function refreshPlayerMenu() {
     if (menuMsg.content !== newText) {
         await menuMsg.edit(newText).catch(() => {});
     }
-}
-
-let negotiated = false;
-let v01 = false;
-let agreed = new Set();
-let modInfo = { modVersion: null, mcVersion: null, schema: null };
-let modUnknownFeatures = [];
-
-function isConnected() { return negotiated || v01; }
-function canSend(type) { return agreed.has(type); }
-function socketIsOpen() {
-    return [...wss.clients].some(c => c.readyState === WebSocket.OPEN);
 }
 
 function getWorldDirectory(serverDir) {
@@ -2102,6 +2398,7 @@ function renderRestoreConfirm(player, backupName) {
 
 
 
+
 // Config menu
 
 
@@ -2122,7 +2419,7 @@ function isPanelConfigLocked() {
 
         return config.lockServerDirectory === true;
     } catch (err) {
-        console.error("Failed to check server directory lock:", err);
+        console.error(`Failed to check server directory lock:`, err);
         return true;
     }
 }
@@ -2438,17 +2735,17 @@ async function getDiscordCachedSkin(username, uuid) {
         let realUuid = uuid.replace(/-/g, '');
         if (realUuid.length !== 32) {
             const lookup = await fetch(`https://api.mojang.com/users/profiles/minecraft/${username}`);
-            if (!lookup.ok) throw new Error("Player not found");
+            if (!lookup.ok) throw new Error(`Player not found`);
             const lookupData = await lookup.json();
             realUuid = lookupData.id;
         }
 
         const mojangRes = await fetch(`https://sessionserver.mojang.com/session/minecraft/profile/${realUuid}`);
-        if (!mojangRes.ok) throw new Error("Profile not found");
+        if (!mojangRes.ok) throw new Error(`Profile not found`);
         const profile = await mojangRes.json();
         
         const texturesProp = profile.properties.find(p => p.name === 'textures');
-        if (!texturesProp) throw new Error("No textures");
+        if (!texturesProp) throw new Error(`No textures`);
         
         const decoded = JSON.parse(Buffer.from(texturesProp.value, 'base64').toString('utf-8'));
         const newMojangUrl = decoded.textures.SKIN.url;
@@ -2525,6 +2822,19 @@ async function getDiscordCachedSkin(username, uuid) {
 
 
 
+
+
+let negotiated = false;
+let v01 = false;
+let agreed = new Set();
+let modInfo = { modVersion: null, mcVersion: null, schema: null };
+let modUnknownFeatures = [];
+
+function isConnected() { return negotiated || v01; }
+function canSend(type) { return agreed.has(type); }
+function socketIsOpen() {
+    return [...wss.clients].some(c => c.readyState === WebSocket.OPEN);
+}
 
 async function handleCap(Message, args) {
     const FEATURE_GROUPS = getGroups();
@@ -2685,6 +2995,24 @@ function getGroupStatus(group) {
 }
 
 
+function getGroups() {
+    return {
+        core: {
+            features: [...core_capabilities],
+            minModVersion: GROUP_VERSIONS.core
+        },
+        config: {
+            features: capabilities.filter(c => c.startsWith(`config:`)),
+            minModVersion: GROUP_VERSIONS.config
+        },
+        cfgkey: {
+            features: capabilities.filter(c => c.startsWith(`cfgkey:`)),
+            minModVersion: GROUP_VERSIONS.cfgkey
+        }
+    };
+}
+
+
 
 
 const client = new Client({
@@ -2696,55 +3024,76 @@ const client = new Client({
 });
 
 client.once('clientReady', async () => {
-console.log(`[Discord] Logged in as ${client.user.tag}`);
+    console.log(`[Discord] Logged in as ${client.user.tag}`);
 
-const playerData = await getCachedPlayers();
+    const playerData = await getCachedPlayers();
 
-for (const player of playerData) {
-    console.log(`${player.username}: ${player.uuid}`)
-}
-
-if (panelTickInterval) clearInterval(panelTickInterval);
-panelTickInterval = setInterval(panelTick, panelConfig.panelTickInterval*1000); 
-        
-initFileMenu();
-initPlayerMenu();
-initBackupMenu();
-initConfigMenu();
-setTimeout(updateDashboard, panelConfig.panelTickInterval*1000);
-
-const cacheChannel = client.channels.cache.get(panelConfig.panelChatSyncCacheChannelId);
-if (cacheChannel) {
-    try {
-        const messages = await cacheChannel.messages.fetch({ limit: MAX_SKIN_CACHE });
-        messages.forEach(msg => {
-            if (msg.attachments.size > 0) {
-                const match = msg.content.match(/Skin cache for: (.*)/);
-                if (match && match[1]) {
-                    const username = match[1];
-                    const cleanUrl = msg.attachments.first().url.split('?')[0];
-
-                    skinCache.set(username, { 
-                        url: cleanUrl, 
-                        lastChecked: 0,
-                        mojangUrl: null
-                    });
-                }
-            }
-        });
-        console.log(`[Cache] Loaded ${skinCache.size} skins from Discord.`);
-    } catch (err) {
-        console.error("Failed to load skin cache:", err.message);
+    for (const player of playerData) {
+        console.log(`${player.username}: ${player.uuid}`)
     }
-}});
+
+    if (panelTickInterval) clearInterval(panelTickInterval);
+    panelTickInterval = setInterval(panelTick, panelConfig.panelTickInterval*1000); 
+            
+    await cleanupStaleLinkMessages();
+    initFileMenu();
+    initPlayerMenu();
+    initBackupMenu();
+    initConfigMenu();
+    setTimeout(updateDashboard, panelConfig.panelTickInterval*1000);
+
+    const cacheChannel = client.channels.cache.get(panelConfig.panelChatSyncCacheChannelId);
+    if (cacheChannel) {
+        try {
+            const messages = await cacheChannel.messages.fetch({ limit: MAX_SKIN_CACHE });
+            messages.forEach(msg => {
+                if (msg.attachments.size > 0) {
+                    const match = msg.content.match(/Skin cache for: (.*)/);
+                    if (match && match[1]) {
+                        const username = match[1];
+                        const cleanUrl = msg.attachments.first().url.split('?')[0];
+
+                        skinCache.set(username, { 
+                            url: cleanUrl, 
+                            lastChecked: 0,
+                            mojangUrl: null
+                        });
+                    }
+                }
+            });
+            console.log(`[Cache] Loaded ${skinCache.size} skins from Discord.`);
+        } catch (err) {
+            console.error(`Failed to load skin cache:`, err.message);
+        }
+    }});
 
     client.on(`interactionCreate`, async(interaction) => {
         if(!interaction.isChannelSelectMenu()) return;
-        
+            
         if(interaction.customId === `ch-select`){
+            readConfigs();
+
+            if (interaction.guildId !== syncConfig.chatSyncGuildId) {
+                return interaction.reply({
+                    content: `\`\`\`[ Error ] This is not the registered chat sync server\`\`\``,
+                    flags: `Ephemeral`
+                })
+            }
+
+            const isAdmin = 
+            interaction.guild?.ownerId === interaction.user.id ||
+            interaction.memberPermissions?.has(`ManageGuild`) ||
+            interaction.memberPermissions?.has(`Administrator`);
+
+            if (!isAdmin) {
+                return interaction.reply({
+                    content: `[ Error ] You do not have the permissions to set the chat sync channel.`
+                })
+            }
+
             const selectedChannelId = interaction.values[0];
             const selectedChannel = client.channels.cache.get(selectedChannelId);
-            if (!selectedChannel) return interaction.reply({ content: "Channel not found."});
+            if (!selectedChannel) return interaction.reply({ content: `Channel not found.`});
 
             try {
                 const chatWebhook = await selectedChannel.createWebhook({
@@ -2764,7 +3113,7 @@ if (cacheChannel) {
                     content: `Synced channel set to <#${selectedChannelId}>!`, 
                 });
             } catch (err) {
-                console.error("Failed to create webhook:", err);
+                console.error(`Failed to create webhook:`, err);
                 await interaction.reply({ 
                     content: `Failed to create webhook. Is the \`Manage Webhooks\` permission granted?`, 
                 });
@@ -2772,53 +3121,149 @@ if (cacheChannel) {
         }
     });
 
+    client.on(`messageDelete`, (message) => {
+        if (!message?.id) return;
+
+        const dlToken = downloadTokenMessages.get(message.id);
+        if (dlToken){
+        downloadTokens.delete(dlToken);
+        downloadTokenMessages.delete(message.id);
+        console.log(`[Download] Link message ${message.id} deleted - link is invalidated.`)
+        }
+
+        const ulToken = uploadTokenMessages.get(message.id);
+        if (ulToken) {
+            uploadTokens.delete(ulToken);
+            uploadTokenMessages.delete(message.id);
+        }
+    });
+
     client.on(`messageCreate`, async(Message) => {
         if(Message.author.bot) return;
+        if (!Message.guildId) return;
 
         readConfigs();
 
         const isUnconfigured = (!panelConfig.panelGuildId || !syncConfig.chatSyncGuildId);
 
         if (isUnconfigured) {
-            const content = Message.content.trim().toLowerCase().replace(/\s+/g, ' ');
-            const isAdmin = Message.member.permissions.has('ManageGuild') || Message.member.permissions.has('Administrator');
+            const content = Message.content.trim().toLowerCase().replace(/\s+/g, ` `);
+            const isAdmin = Message.member.permissions.has(`ManageGuild`) || Message.member.permissions.has(`Administrator`);
 
             if (isAdmin) {
-                if (content === '%panel setup') {
-                    if (!Message.guildId) return Message.channel.send("```[PANEL:ERROR] This command can only be used in a server```");
+                if (content === `%panel setup` || content === `%panel reset`) {
+                    if (!Message.guildId) {
+                        return Message.channel.send(`\`\`\`[ Error ] This command can only be used in a server\`\`\``);
+                    }
+
+                    if (content === '%panel reset') {
+                        if (Message.guildId !== panelConfig.panelGuildId || !checkPanelAccess(Message)) {
+                            return Message.channel.send(`\`\`\`[ Error ] You do not have panel access.\`\`\``)
+                        }
+                        if (!panelConfig.panelGuildId) {
+                            return Message.channel.send(`\`\`\`[ Info ] No panel is configured.\`\`\``);
+                        }
+
+                        const guild = Message.guild;
+                        let deleted = 0;
+
+                        const channelIds = [
+                            panelConfig.panelConsoleChannelId,
+                            panelConfig.panelDashboardChannelId,
+                            panelConfig.panelSchedulesChannelId,
+                            panelConfig.panelBackupsChannelId,
+                            panelConfig.panelPlayersChannelId,
+                            panelConfig.panelFilesChannelId,
+                            panelConfig.panelConfigChannelId,
+                            panelConfig.panelHelpChannelId,
+                        ].filter(Boolean);
+
+                        let categoryId = null;
+                        for (const id of channelIds) {
+                            const ch = guild.channels.cache.get(id);
+                            if (ch && ch.parentId) {
+                                categoryId = ch.parentId;
+                                break;
+                            }
+                        }
+
+                        if (categoryId) {
+                            const category = guild.channels.cache.get(categoryId);
+                            if (category) {
+                                for (const child of category.children.cache.values()) {
+                                    try { await child.delete(); deleted++; } catch {}
+                                }
+                                try { await category.delete(); } catch {}
+                            }
+                        }
+
+                        const keepKeys = [`panelAccessRoleId`, `panelTickInterval`, `panelServerDirectory`,
+                                        `panelServerStartCmd`, `panelServerStopCmd`, `panelWebPort`,
+                                        `panelWebPassword`, `panelChatSyncCacheChannelId`];
+                        const fresh = { ...defaultPanelConfig };
+                        for (const k of keepKeys) fresh[k] = panelConfig[k];
+                        panelConfig = fresh;
+                        savePanelConfig();
+
+                        return Message.channel.send(
+                            `\`\`\`[ Info ] Panel reset. Deleted ${deleted} channel(s). Run %panel setup to rebuild.\`\`\``
+                        );
+                    }
+
+                    if (panelConfig.panelGuildId) {
+                        return Message.channel.send(
+                            `\`\`\`[ Info ] A panel is already configured in this server.\n` +
+                            `Run %panel reset first if you want to rebuild it.\`\`\``
+                        );
+                    }
+
+                    const isAdmin = Message.member.permissions.has('ManageGuild') ||
+                                    Message.member.permissions.has('Administrator');
+                    if (!isAdmin) {
+                        return Message.channel.send(
+                            `\`\`\`[ Error ] You need the [Manage Server] permission to set up the panel.\`\`\``
+                        );
+                    }
 
                     panelConfig.panelGuildId = Message.guildId;
+                    panelConfig.panelOwnerId = Message.author.id;
                     savePanelConfig();
-                    
-                    await Message.channel.send(`\`\`\`[PANEL:INFO] Panel Server registered in [${Message.guild.name}]. Configuring channels...\`\`\``);
-                    
-                    
+
+                    await Message.channel.send(
+                        `\`\`\`[ Info ] Panel Server registered in [${Message.guild.name}]. Configuring channels...\`\`\``
+                    );
+
                     try {
-                            const category = await Message.guild.channels.create({
-                                name: 'Server panel',
-                                type: ChannelType.GuildCategory,
-                                permissionOverwrites: [
-                                    {
-                                        id: Message.guild.roles.everyone.id,
-                                        deny: ['ViewChannel'],
-                                    },
-                                    {
-                                        id: client.user.id,
-                                        allow: ['ViewChannel', 'SendMessages', 'EmbedLinks'],
-                                    }
-                                ]
-                            });
+                        const category = await Message.guild.channels.create({
+                            name: `Server panel`,
+                            type: ChannelType.GuildCategory,
+                            permissionOverwrites: [
+                                {
+                                    id: Message.guild.roles.everyone.id,
+                                    deny: [`ViewChannel`],
+                                },
+                                {
+                                    id: client.user.id,
+                                    allow: [`ViewChannel`, `SendMessages`, `EmbedLinks`, `ManageMessages`, `ReadMessageHistory`],
+                                },
+                                {
+                                    id: Message.author.id,
+                                    allow: [`ViewChannel`, `SendMessages`, `ReadMessageHistory`, `ManageMessages`],
+                                },
+                            ]
+                        });
+
                         const names = [
-                            'console',
-                            'dashboard',
-                            'schedules',
-                            'backups',
-                            'players',
-                            'files',
-                            'config',
-                            'help'
+                            `console`,
+                            `dashboard`,
+                            `schedules`,
+                            `backups`,
+                            `players`,
+                            `files`,
+                            `config`,
+                            `help`
                         ];
-                        
+
                         for (const name of names) {
                             try {
                                 const ch = await Message.guild.channels.create({
@@ -2828,38 +3273,58 @@ if (cacheChannel) {
                                 });
 
                                 const key = `panel${name.split('-').map(w => w.charAt(0).toUpperCase() + w.slice(1)).join('')}ChannelId`;
-
                                 panelConfig[key] = ch.id;
-                                savePanelConfig(); 
-                                
-                                console.log(`[SETUP] Created #${name} (ID: ${ch.id})`);
+                                savePanelConfig();
+
+                                console.log(`[ Info ] Created #${name} (ID: ${ch.id})`);
 
                                 await new Promise(resolve => setTimeout(resolve, 2500));
-
                             } catch (err) {
-                                console.error(`[PANEL:SETUP] Failed to create #${name}:`, err);
+                                console.error(`[ Error ] Failed to create #${name}:`, err);
                             }
                         }
-                        savePanelConfig();
-                        return Message.channel.send("```[PANEL:SETUP] Server management panel configured successfully!```");
+
+                        try { await initFileMenu(); } catch (e) { console.error(e); }
+                        try { await initPlayerMenu(); } catch (e) { console.error(e); }
+                        try { await initBackupMenu(); } catch (e) { console.error(e); }
+                        try { await initConfigMenu(); } catch (e) { console.error(e); }
+                        try { await updateDashboard(); } catch (e) { console.error(e); }
+
+                        return Message.channel.send(
+                            `\`\`\`[ Info ] Server management panel configured successfully!\n` +
+                            `Use %panel reset if you need to reset it.\`\`\``
+                        );
                     } catch (e) {
                         console.error(e);
-                        return Message.channel.send("```[PANEL] Failed to create channels. Check if the [Manage Channels] permission is granted.```");
+                        return Message.channel.send(
+                            `\`\`\`[ Error ] Failed to create channels. Check if the [Manage Channels] permission is granted.\`\`\``
+                        );
                     }
                 }
 
-                if (content === '%chatsync setup') {
-                    if (!Message.guildId) return Message.channel.send("```[ERROR] This command can only be used in a server```");
+                if (content === `%chatsync setup`) {
+                    if (!Message.guildId) return Message.channel.send(`\`\`\`[ Error ] This command can only be used in a server\`\`\``);
                     syncConfig.chatSyncGuildId = Message.guildId;
                     saveSyncConfig();
-                    return Message.channel.send("```[SYSTEM] Chat Sync Server registered! Go to your chat channel and run `%setup` to link the channel.```");
+                    return Message.channel.send(`\`\`\`[ Info ] Chat Sync Server registered! Go to your chat channel and run %setup to link the channel\`\`\``);
                 }
-            } else {
-                return;
             }
         }
 
         if (Message.guildId === panelConfig.panelGuildId) {
+
+            const panelChannelIds = [
+                panelConfig.panelConsoleChannelId,
+                panelConfig.panelDashboardChannelId,
+                panelConfig.panelSchedulesChannelId,
+                panelConfig.panelBackupsChannelId,
+                panelConfig.panelPlayersChannelId,
+                panelConfig.panelFilesChannelId,
+                panelConfig.panelConfigChannelId,
+                panelConfig.panelHelpChannelId
+            ].filter(Boolean);
+
+            if (panelChannelIds.includes(Message.channelId) && !checkPanelAccess(Message)) return;
 
             if (Message.channelId === panelConfig.panelConsoleChannelId) {
                 const input = Message.content.trim();
@@ -2954,7 +3419,7 @@ if (cacheChannel) {
                 const menuMsg = await channel.messages.fetch(panelConfig.panelBackupsMessageId).catch(() => null);
                 
                 if (!menuMsg) {
-                    panelConfig.panelBackupsMessageId = "";
+                    panelConfig.panelBackupsMessageId = ``;
                     savePanelConfig();
                     return initBackupMenu();
                 }
@@ -3067,12 +3532,12 @@ if (cacheChannel) {
                     backupConfigState = {
                         active: true,
                         step: 1,
-                        mode: "create",
+                        mode: `create`,
                         ruleId: null,
-                        name: "",
-                        exclude: "",
-                        destination: "",
-                        maxBackups: ""
+                        name: ``,
+                        exclude: ``,
+                        destination: ``,
+                        maxBackups: ``
                     };
 
                     return menuMsg.edit(renderBackupConfigMenu());
@@ -3097,7 +3562,7 @@ if (cacheChannel) {
                     backupConfigState = {
                         active: true,
                         step: 1,
-                        mode: "edit",
+                        mode: `edit`,
                         ruleId: rule.id,
                         name: rule.name,
                         exclude: rule.exclude.join(', '),
@@ -3198,7 +3663,7 @@ if (cacheChannel) {
                         return;
                     }
 
-                    if (firstChar === 'N' || firstChar === 'Q') {
+                    if (firstChar === `N` || firstChar === `Q`) {
                         backupMenuState.pendingConfirm = null;
                         backupMenuState.isShowingPopup = false;
 
@@ -3217,7 +3682,7 @@ if (cacheChannel) {
                 }
 
             if (backupMenuState.pendingDelete) {
-                if (firstChar === 'Y') {
+                if (firstChar === `Y`) {
                     const rule = backupMenuState.pendingDelete;
 
                     try {
@@ -3227,7 +3692,7 @@ if (cacheChannel) {
                         );
 
                         if (!fs.existsSync(rulePath)) {
-                            throw new Error("Rule file no longer exists.");
+                            throw new Error(`Rule file no longer exists.`);
                         }
 
                         fs.unlinkSync(rulePath);
@@ -3271,7 +3736,7 @@ if (cacheChannel) {
                     return;
                 }
 
-                if (firstChar === 'N' || firstChar === 'Q') {
+                if (firstChar === `N` || firstChar === `Q`) {
                     backupMenuState.pendingDelete = null;
                     backupMenuState.isShowingPopup = false;
 
@@ -3320,7 +3785,7 @@ if (cacheChannel) {
                 const menuMsg = await channel.messages.fetch(panelConfig.panelPlayersMessageId).catch(() => null);
                 
                 if (!menuMsg) {
-                    panelConfig.panelPlayersMessageId = "";
+                    panelConfig.panelPlayersMessageId = ``;
                     savePanelConfig();
                     return initPlayerMenu();
                 }
@@ -3540,13 +4005,143 @@ if (cacheChannel) {
                 const menuMsg = await channel.messages.fetch(panelConfig.panelFilesMessageId).catch(() => null);
                 
                 if (!menuMsg) {
-                    panelConfig.panelFilesMessageId = "";
+                    panelConfig.panelFilesMessageId = ``;
                     savePanelConfig();
                     return initFileMenu();
                 }
 
                 const serverDir = path.resolve(__dirname, panelConfig.panelServerDirectory);
                 const targetDir = path.join(serverDir, fileMenuState.currentDir);
+
+                if (fileMenuState.pendingDownload) {
+                    // if (firstChar === `E`) {
+                    //     const pending = fileMenuState.pendingDownload;
+                    //     fileMenuState.pendingDownload = null;
+                    //     fileMenuState.isShowingPopup = false;
+
+                    //     const format = detectConfigFormat(pending.name);
+                    //     if (format === `text`){
+                    //         loadFiles();
+                    //         await menuMsg.edit(safeCodeBlock(
+                    //             `[ Error ]\nThis file's format is not supported. Please download it and edit externally.`, 3900, ini
+                    //         ));
+                    //         return;
+                    //     }
+
+                    //     const serverDir = path.resolve(__dirname, panelConfig.panelServerDirectory);
+                    //     const fullPath = path.join(serverDir, pending.dir, pending.name);
+
+                    //     if (!isPathInside(serverDir, fullPath) || !fs.existsSync(fullPath)) {
+                    //         loadFiles();
+                    //         await menuMsg.edit(safeCodeBlock(`
+                    //             [ Error ]\nFile not found
+                    //         `, 3900, `ini`));
+                    //         return;
+                    //     }
+
+                    //     let stat;
+                    //     try {stat = fs.statSync(fullPath);} catch {
+                    //         loadFiles();
+                    //         await menuMsg.edit(safeCodeBlock(`[ Error ]\n File could not be read`, 3900, `ini`));
+                    //         return;
+                    //     }
+
+                    //     let entries
+                    // }
+                    if (firstChar === `D`) {
+                        const pending = fileMenuState.pendingDownload;
+                        fileMenuState.pendingDownload = null;
+                        fileMenuState.isShowingPopup = false;
+
+                        const serverDir = path.resolve(__dirname, panelConfig.panelServerDirectory);
+                        const fullPath = path.join(serverDir, pending.dir, pending.name);
+
+                        if (!isPathInside(serverDir, fullPath) || !fs.existsSync(fullPath)) {
+                            loadFiles();
+                            await menuMsg.edit(safeCodeBlock(`[ Error ]\nFile not found.`, 3900, `ini`))
+                            return;
+                        }
+
+                        let stat;
+                        try { stat = fs.statSync(fullPath); } catch {
+                        loadFiles();
+                        await menuMsg.edit(safeCodeBlock(`[ Error ]\nFile could not be read.`, 3900, `ini`))
+                        return;
+                        }
+
+                        if (!stat.isFile()) {
+                            loadFiles();
+                            await menuMsg.edit(safeCodeBlock(`[ Error ]\nNot a file.`, 3900, `ini`));
+                            return;
+                        }
+
+                        const token = createDownloadToken(fullPath, pending.name);
+                        const url = `${getDownloadBaseUrl()}/download/${token}`;
+                        const sizeMB = (stat.size/1024/1024).toFixed(2);
+
+                        loadFiles();
+                        await menuMsg.edit((renderFileMenu()));
+
+                        const channel = client.channels.cache.get(panelConfig.panelFilesChannelId);
+                        if (!channel) return;
+
+                            try {
+                                const expiresAt = Date.now() + DOWNLOAD_TOKEN_TTL_MS;
+
+                                function remainingLabel() {
+                                    const ms = Math.max(0, expiresAt - Date.now());
+                                    const mins = Math.ceil(ms / 60000);
+                                    return `${mins}m`;
+                                }
+
+                                function buildButton() {
+                                    return new ActionRowBuilder().addComponents(
+                                        new ButtonBuilder()
+                                            .setLabel(`${pending.name} (${remainingLabel()})`)
+                                            .setStyle(ButtonStyle.Link)
+                                            .setURL(url)
+                                    );
+                                }
+
+                                const tempMsg = await channel.send({
+                                    components: [buildButton()]
+                                });
+                                downloadTokenMessages.set(tempMsg.id, token);
+
+                                const ticker = setInterval(() => {
+                                    if (Date.now() >= expiresAt) {
+                                        clearInterval(ticker);
+                                        tempMsg.delete().catch(() => {});
+                                        downloadTokens.delete(token);
+                                        downloadTokenMessages.delete(tempMsg.id);
+                                        return;
+                                    }
+                                    tempMsg.edit({ components: [buildButton()] }).catch(() => {
+                                        clearInterval(ticker);
+                                    });
+                                }, 60 * 1000);
+
+                                setTimeout(() => {
+                                    clearInterval(ticker);
+                                    tempMsg.delete().catch(() => {});
+                                    downloadTokens.delete(token);
+                                }, DOWNLOAD_TOKEN_TTL_MS);
+                            } catch (err) {
+                                console.error(`[Download] Failed to post link:`, err);
+                            }
+                        return;
+                    }
+
+                    if (firstChar === `Q`) {
+                        fileMenuState.pendingDownload = null;
+                        fileMenuState.isShowingPopup = false;
+                        loadFiles();
+                        await menuMsg.edit(renderFileMenu())
+                        return;
+                    }
+                    return menuMsg.edit(renderFileOperationConfirm(fileMenuState.pendingDownload.name));
+                }
+                
 
                 if (fileMenuState.pendingConfirm) {
                     if (firstChar === 'Y') {
@@ -3593,10 +4188,10 @@ if (cacheChannel) {
                     return; 
                 }
                 if (firstChar === 'B' && input.length === 1) {
-                    if (fileMenuState.currentDir !== "") {
+                    if (fileMenuState.currentDir !== ``) {
                         const parts = fileMenuState.currentDir.split('/').filter(p => p);
                         parts.pop();
-                        fileMenuState.currentDir = parts.length > 0 ? parts.join('/') + '/' : "";
+                        fileMenuState.currentDir = parts.length > 0 ? parts.join('/') + '/' : ``;
                         loadFiles();
                         await menuMsg.edit(renderFileMenu());
                     }
@@ -3613,8 +4208,12 @@ if (cacheChannel) {
                             loadFiles();
                             await menuMsg.edit(renderFileMenu());
                         } else {
+                            fileMenuState.pendingDownload = {
+                                name: selectedItem.name,
+                                dir: fileMenuState.currentDir
+                            };
                             fileMenuState.isShowingPopup = true;
-                            await menuMsg.edit(safeCodeBlock(`[ Select ]\n\nFile: ${selectedItem.name}\n\nSend any message to dismiss`, 3900, 'ini'));
+                            await menuMsg.edit(renderFileOperationConfirm(selectedItem.name));
                         }
                     }
                     return;
@@ -3670,22 +4269,58 @@ if (cacheChannel) {
                     return;
                 }
 
-                // if (firstChar === 'S') {
-                //     fileMenuState.isShowingPopup = true;
-                //     let sizePrompt = `[ SIZES ]\nPath: /${fileMenuState.currentDir}\n\n`;
-                //     const filesToCheck = selectedItem ? [selectedItem] : fileMenuState.files;
+                if (firstChar === 'U' && input.length === 1) {
+                    const token = createUploadToken(fileMenuState.currentDir, null);
+                    const url = `${getDownloadBaseUrl()}/upload/${token}`;
+                    const expiresAt = Date.now() + UPLOAD_TOKEN_TTL_MS;
+                    const maxMB = parseInt(panelConfig.panelUploadMaxSizeMB) || 100;
 
-                //     filesToCheck.forEach((file) => {
-                //         try {
-                //             const stats = fs.statSync(path.join(targetDir, file.name));
-                //             const sizeMB = (stats.size / (1024 * 1024)).toFixed(2);
-                //             sizePrompt += `[${sizeMB} MB] ${file.name}\n`;
-                //         } catch (e) {}
-                //     });
-                //     sizePrompt += `\nSend any message to dismiss`;
-                //     await menuMsg.edit(safeCodeBlock(sizePrompt, 3900, 'ini'));
-                //     return;
-                // }
+                    function buildUploadButton() {
+                        const ms = Math.max(0, expiresAt - Date.now());
+                        const mins = Math.ceil(ms / 60000);
+                        return new ActionRowBuilder().addComponents(
+                            new ButtonBuilder()
+                                .setLabel(`Upload (${mins}m)`)
+                                .setStyle(ButtonStyle.Link)
+                                .setURL(url)
+                        );
+                    }
+
+                    try {
+                        const tempMsg = await channel.send({
+                            content: safeCodeBlock(
+                                `Uploads to: /${fileMenuState.currentDir}\n` +
+                                `Max size: ${maxMB} MB\n\n`,
+                                2000,
+                                `ini`
+                            ),
+                            components: [buildUploadButton()]
+                        });
+
+                        uploadTokenMessages.set(tempMsg.id, token);
+
+                        const ticker = setInterval(() => {
+                            if (Date.now() >= expiresAt) {
+                                clearInterval(ticker);
+                                tempMsg.delete().catch(() => {});
+                                uploadTokens.delete(token);
+                                uploadTokenMessages.delete(tempMsg.id);
+                                return;
+                            }
+                            tempMsg.edit({ components: [buildUploadButton()] }).catch(() => clearInterval(ticker));
+                        }, 60 * 1000);
+
+                        setTimeout(() => {
+                            clearInterval(ticker);
+                            tempMsg.delete().catch(() => {});
+                            uploadTokens.delete(token);
+                            uploadTokenMessages.delete(tempMsg.id);
+                        }, UPLOAD_TOKEN_TTL_MS);
+                    } catch (err) {
+                        console.error(`[Upload] Failed to post link:`, err);
+                    }
+                    return;
+                }
             }
 
             if (Message.channelId === panelConfig.panelConfigChannelId) {
@@ -3849,8 +4484,8 @@ if (cacheChannel) {
                 if (!cmd) return;
 
                 if (cmd === 'cmdlock') {
-                    const isAllowed = Message.guild.ownerId === Message.author.id || 
-                                    Message.member.permissions.has('ManageGuild') || 
+                    const isAllowed = Message.guild.ownerId === Message.author.id ||
+                                    Message.member.permissions.has('ManageGuild') ||
                                     Message.member.permissions.has('Administrator');
 
                     if (!isAllowed) {
@@ -3864,37 +4499,40 @@ if (cacheChannel) {
                         const embed = new EmbedBuilder()
                             .setTitle('Command locks')
                             .addFields(
-                                { name: 'setup', value: `\`${syncConfig.setupLocked}\``, inline: true },
+                                { name: 'setup',  value: `\`${syncConfig.setupLocked}\``,  inline: true },
                                 { name: 'toggle', value: `\`${syncConfig.toggleLocked}\``, inline: true },
-                                { name: 'cfg', value: `\`${syncConfig.cfgLocked}\``, inline: true },
-                                { name: 'cap', value: `\`${syncConfig.capLocked}\``, inline: true },
-                                { name: 'help', value: `\`${syncConfig.helpLocked}\``, inline: true },
-                                { name: 'test', value: `\`${syncConfig.testLocked}\``, inline: true }
+                                { name: 'cfg',    value: `\`${syncConfig.cfgLocked}\``,    inline: true },
+                                { name: 'cap',    value: `\`${syncConfig.capLocked}\``,    inline: true },
+                                { name: 'help',   value: `\`${syncConfig.helpLocked}\``,   inline: true },
+                                { name: 'test',   value: `\`${syncConfig.testLocked}\``,   inline: true }
                             )
                             .setFooter({ text: 'Use %cmdlock <key> <true|false> to change a setting.' });
-                        
+
                         return Message.reply({ embeds: [embed] });
                     }
 
                     const key = args[0]?.toLowerCase();
-                    const value = args[1]?.toLowerCase();
+                    const valueStr = args[1]?.toLowerCase();
+
+                    if (key === 'cmdlock') {
+                        return Message.reply(`\`\`\`The permissions for %cmdlock can only be changed in the config file\`\`\``);
+                    }
+
                     const lockKey = `${key}Locked`;
-
-                    if (lockKey === 'cmdlockLocked') {
-                        return Message.reply("```You cannot change the permissions for %cmdperms.```");
-                    }
-
                     if (!(lockKey in syncConfig)) {
-                        return Message.reply(`\`\`\`${key} is invalid.\nAvailable keys: [setup] [toggle] [cfg] [cap] [help] [test]\`\`\``);
+                        return Message.reply(
+                            `\`\`\`${key} is invalid.\nAvailable keys: [setup] [toggle] [cfg] [cap] [help] [test]\`\`\``
+                        );
                     }
 
-                    if (!value || (value !== false && value !== false)) {
-                        return Message.reply('\`\`\`Value must be [true] (locked) or [false] (unlocked).\`\`\`');
-                    }   
+                    if (valueStr !== 'true' && valueStr !== 'false') {
+                        return Message.reply('```Value must be [true] (locked) or [false] (unlocked).```');
+                    }
 
-                    syncConfig[lockKey] = value;
+                    syncConfig[lockKey] = (valueStr === 'true');
                     saveSyncConfig();
-                    return Message.reply(`\`\`\`Set [${key}] to [${value}]\`\`\``);
+
+                    return Message.reply(`\`\`\`Set [${key}] to [${syncConfig[lockKey]}]\`\`\``);
                 }
 
                 const cmdLockkey = `${cmd}Locked`;
@@ -3932,7 +4570,7 @@ if (cacheChannel) {
                     syncConfig.syncEnabled = !syncConfig.syncEnabled;
                     saveSyncConfig();
 
-                    const status = syncConfig.syncEnabled ? "enabled" : "disabled";
+                    const status = syncConfig.syncEnabled ? `enabled` : `disabled`;
                     return Message.reply(`\`\`\`Chat sync is now ${status}\`\`\``);
                 }
 
@@ -3990,17 +4628,17 @@ if (cacheChannel) {
                         let sent = false;
                         wss.clients.forEach((client) => {
                             if (client.readyState === WebSocket.OPEN) {
-                                client.send(JSON.stringify({ type: "config" })); 
+                                client.send(JSON.stringify({ type: `config` })); 
                                 sent = true;
                             }
                         });
 
-                        if (!sent) return Message.reply("```Minecraft server not connected.```");
+                        if (!sent) return Message.reply(`\`\`\`Minecraft server not connected.\`\`\``);
 
                         try {
                             await configPromise;
                         } catch {
-                            return Message.reply("```The mod didn't respond to the config in time. Try %cfg again```");
+                            return Message.reply(`\`\`\`The mod didn't respond to the config in time. Try %cfg again\`\`\``);
                         }
 
                         const availableKeys = [...agreed]
@@ -4017,7 +4655,7 @@ if (cacheChannel) {
                     }
 
                     if (!canSend(`config:configWrite`)) {
-                        return Message.reply("```\nThis mod version does not support writing configs.\n```");
+                        return Message.reply(`\`\`\`\nThis mod version does not support writing configs.\n\`\`\``);
                     }
 
                     const key = args[0];
@@ -4029,13 +4667,13 @@ if (cacheChannel) {
 
                     if (!availableKeys.includes(key)) {
                         if (availableKeys.length === 0) {
-                            return Message.reply("```This mod does not have any config keys to change.```");
+                            return Message.reply(`\`\`\`This mod does not have any config keys to change.\`\`\``);
                         }
                         return Message.reply(`\`\`\`Invalid key. Available keys: ${availableKeys.map(k => `\`${k}\``).join(', ')}\`\`\``);
                     }
 
                     if (valueStr !== false && valueStr !== false) {
-                        return Message.reply("\`\`\`Value must be `true` or `false`.\`\`\`");
+                        return Message.reply(`\`\`\`Value must be "true" or "false".\`\`\``);
                     }
 
                     const value = valueStr === false;
@@ -4043,7 +4681,7 @@ if (cacheChannel) {
                     wss.clients.forEach((client) => {
                         if (client.readyState === WebSocket.OPEN) {
                             client.send(JSON.stringify({
-                                type: "config",
+                                type: `config`,
                                 key: key,
                                 value: value
                             }));
@@ -4286,13 +4924,329 @@ if (cacheChannel) {
         });
     });
 
-    wss.on(`error`, (err) => {
-        console.log(`[Error] WebSocket error`, err)
-    });
-
 const webServer = http.createServer(async (req, res) => {
     const parsedUrl = url.parse(req.url, true);
 
+    if (parsedUrl.pathname.startsWith(`/download/`)) {
+        const token = parsedUrl.pathname.slice(`/download/`.length);
+
+        if (!/^[0-9a-f]{32}$/.test(token)) {
+            return res.destroy();
+        }
+
+        const entry = downloadTokens.get(token);
+
+        if (!entry) {
+            res.writeHead(204);
+            return res.end();
+        }
+
+        if (entry.expiresAt <= Date.now()) {
+            downloadTokens.delete(token);
+            res.writeHead(204);
+            return res.end();
+        }
+
+        if (!fs.existsSync(entry.fullPath)) {
+            downloadTokens.delete(token);
+            res.writeHead(404, { 'Content-Type': 'text/plain' });
+            return res.end(`This file no longer exists`)
+        }
+
+        let stat;
+        try {
+            stat = fs.statSync(entry.fullPath);
+        } catch {
+            res.writeHead(500, { 'Content-Type': 'text/plain' });
+            return res.end(`Unable to read file`);
+        }
+
+        if (!stat.isFile()) {
+            res.writeHead(400, { 'Content-Type': 'text/plain' });
+            return res.end(`Not a file`);
+        }
+
+        const safeName = entry.fileName.replace(/["\\\r\n]/g, `_`);
+
+        res.writeHead(200, {
+            'Content-Type': 'application/octet-stream',
+            'content-disposition': `attachment; filename="${safeName}"`,
+            'content-length': stat.size,
+            'cache-control': 'no-store'
+        });
+
+        const stream = fs.createReadStream(entry.fullPath);
+        stream.on(`error`, () => {
+            if (!res.headersSent) res.writeHead(500);
+            res.end();
+        });
+        stream.pipe(res);
+        return;
+    }
+
+    if (parsedUrl.pathname.startsWith(`/upload/`) && req.method === `POST`) {
+        const token = parsedUrl.pathname.slice(`/upload/`.length);
+
+        if (!/^[0-9a-f]{32}$/.test(token)) {
+            try {res.destroy();} catch {}
+            return;
+        }
+
+        const entry = uploadTokens.get(token);
+
+        if (!entry ||entry.expiresAt <= Date.now() || entry.used) {
+            res.writeHead(204);
+            return res.end();
+        }
+
+        const filenameHeader = req.headers[`x-filename`];
+        if (!filenameHeader) {
+            res.writeHead(400, { 'Content-Type': 'text/plain' });
+            return res.end(`Missing header`);
+        }
+
+        let filename;
+        try {
+            filename = decodeURIComponent(String(filenameHeader));
+        } catch {
+            res.writeHead(400, { 'Content-Type': 'text/plain' });
+            return res.end(`Invalid filename encoding`);
+        }
+
+        filename = path.basename(filename);
+
+        if (!filename || filename === `.` || filename === `..` || /[\\/\0]/.test(filename)) {
+            res.writeHead(400, { 'Content-Type': 'text/plain' });
+            return res.end(`Invalid filename`);
+        }
+
+        const serverDir = path.resolve(__dirname, panelConfig.panelServerDirectory);
+        const targetDir = path.resolve(serverDir, entry.dir);
+        const targetPath = path.join(targetDir, filename);
+
+        if (!isPathInside(serverDir, targetPath)) {
+            res.writeHead(400, { 'Content-Type': 'text/plain' });
+            return res.end(`Destination is outside server directory`);
+        }
+
+        const overwrite = req.headers[`x-overwrite`] === `true`;
+
+        if (fs.existsSync(targetPath) && !overwrite) {
+            res.writeHead(409, {
+                'Content-Type': 'application/json',
+                'x-conflict-name': filename
+            });
+            return res.end(JSON.stringify({
+                error: `exists`,
+                filename
+            }));
+        }
+
+        const maxBytes = (parseInt(panelConfig.panelUploadMaxSizeMB) || 500)*1024*1024;
+        const contentLength = parseInt(req.headers['content-length'] || 0);
+
+        if (contentLength > maxBytes) {
+            res.writeHead(413, { 'Content-Type': 'text/plain' });
+            return res.end(`File size exceeded limit of ${maxBytes/1024/1024}MB. Please increase limit in config if needed.`);
+        }
+
+        await fs.promises.mkdir(targetDir, {recursive: true});
+
+        const tempPath = `${targetPath}.upload-${process.pid}-${Date.now}.tmp`;
+        const out = fs.createWriteStream(tempPath, {flags: `wx`});
+
+        let written = 0;
+        let aborted = false;
+
+        const cleanup = async () => {
+            try {out.destroy();} catch {}
+            await fs.promises.unlink(tempPath).catch(() => {});
+        };
+
+        req.on(`data`, (chunk) => {
+            written += chunk.length;
+            if (written > maxBytes) {
+                aborted = true;
+                req.destroy();
+            }
+        });
+
+        req.on(`aborted`, () => {aborted = true});
+
+        try {
+            await new Promise((resolve, reject) => {
+                req.pipe(out);
+                req.on(`error`, reject);
+                out.on(`error`, reject);
+                out.on(`finish`, resolve);
+            });
+
+            if (aborted || written > maxBytes) {
+                await cleanup();
+                res.writeHead(413, { 'Content-Type': 'text/plain' });
+                return res.end(`Upload aborted (exceeded size limit, change in config if needed)`);
+            }
+
+            try {
+                await fs.promises.rename(tempPath, targetPath);
+            } catch(err) {
+                if (overwrite && err.code === `EEXIST` || err.code === `EPERM`) {
+                    await fs.promises.unlink(targetPath).catch(() => {});
+                    await fs.promises.rename(tempPath, targetPath);
+                } else {
+                    throw err;
+                }
+            }
+
+            entry.used = true;
+            uploadTokens.delete(token);
+
+            const msgId = [...uploadTokenMessages.entries()].find(([, t]) => t === token)?.[0];
+            if (msgId) {
+                uploadTokenMessages.delete(msgId);
+                const ch = client.channels.cache.get(panelConfig.panelFilesChannelId);
+                if (ch) ch.messages.fetch(msgId).then(m => m.delete().catch(() => {})).catch(() => {});
+            }
+
+            res.writeHead(200, { 'Content-Type': 'text/plain' });
+            return res.end(`Uploaded successfully: ${filename}`);
+        } catch(err) {
+            await cleanup();
+            res.writeHead(500, { 'Content-Type': 'text/plain' });
+            return res.end(`Upload failed: ${err.message}`);
+        }
+    }
+
+    if (parsedUrl.pathname.startsWith(`/upload/`)) {
+        const token = parsedUrl.pathname.slice(`/upload/`.length);
+
+        if (!/^[0-9a-f]{32}$/.test(token)) {
+            try {res.destroy();} catch {} return;
+        }
+        
+        const entry = uploadTokens.get(token);
+
+        if (!entry) {
+            res.writeHead(204);
+            return res.end();
+        }
+
+        if (entry.expiresAt <= Date.now()) {
+            uploadTokens.delete(token);
+            res.writeHead(204);
+            return res.end();
+        }
+
+        if (entry.used) {
+            res.writeHead(410, { 'Content-Type': `text/plain`});
+            return res.end(`This link has already been used`);
+        }
+
+        const maxMB = parseInt(panelConfig.panelUploadMaxSizeMB) || 500;
+        const dest = `/${entry.dir}`;
+
+            const html = `<!doctype html>
+            <html><head><meta charset="utf-8"><title>Upload</title>
+            <style>
+            body{font-family:monospace;background:#202020;color:#ddd;padding:20px;max-width:700px}
+            input[type=file]{margin:10px 0}
+            button{padding:8px 16px;background:#3b82f6;color:#fff;border:0;border-radius:4px;cursor:pointer}
+            button:disabled{opacity:.5;cursor:not-allowed}
+            #status{margin-top:10px;white-space:pre-wrap}
+            #confirm button {
+                margin-right: 8px;
+                padding: 6px 12px;
+                border: 0;
+                border-radius: 4px;
+                cursor: pointer;
+            }
+            #yes { background: #dc2626; color: #fff; }
+            #no { background: #444; color: #ddd; }
+            </style></head><body>
+            <h2>Upload a file</h2>
+            <p>Destination: <code>${dest}</code></p>
+            <p>Max size: ${maxMB} MB</p>
+            <form id="f">
+            <input type="file" id="file" required>
+            <button type="submit" id="btn">Upload</button>
+            </form>
+            <div id="status"></div>
+            <div id="confirm" style="display:none;margin-top:10px">
+                <p><strong id="conflictName"></strong> already exists. Overwrite?</p>
+                <button id="yes">Yes, overwrite</button>
+                <button id="no">Cancel</button>
+            </div>
+            <script>
+            const f = document.getElementById('f');
+            const statusEl = document.getElementById('status');
+            const btn = document.getElementById('btn');
+            const confirmBox = document.getElementById('confirm');
+            const conflictName = document.getElementById('conflictName');
+            const yesBtn = document.getElementById('yes');
+            const noBtn = document.getElementById('no');
+
+            let pendingFile = null;
+
+            async function upload(file, overwrite) {
+                statusEl.textContent = overwrite ? 'Overwriting…' : 'Uploading…';
+                btn.disabled = true;
+                try {
+                    const headers = { 'x-filename': encodeURIComponent(file.name) };
+                    if (overwrite) headers['x-overwrite'] = 'true';
+
+                    const r = await fetch(location.pathname, {
+                        method: 'POST',
+                        headers,
+                        body: file
+                    });
+
+                    if (r.status === 409 && !overwrite) {
+                        let info = {};
+                        try { info = await r.json(); } catch {}
+                        conflictName.textContent = info.filename || file.name;
+                        pendingFile = file;
+                        confirmBox.style.display = 'block';
+                        statusEl.textContent = '';
+                        btn.disabled = false;
+                        return;
+                    }
+
+                    const t = await r.text();
+                    statusEl.textContent = r.ok ? 'Done: ' + t : 'Error: ' + t;
+                    confirmBox.style.display = 'none';
+                } catch (err) {
+                    statusEl.textContent = 'Error: ' + err.message;
+                }
+                btn.disabled = false;
+            }
+
+            f.onsubmit = async (e) => {
+                e.preventDefault();
+                const file = document.getElementById('file').files[0];
+                if (!file) return;
+                confirmBox.style.display = 'none';
+                await upload(file, false);
+            };
+
+            yesBtn.onclick = async () => {
+                if (!pendingFile) return;
+                const file = pendingFile;
+                pendingFile = null;
+                confirmBox.style.display = 'none';
+                await upload(file, true);
+            };
+
+            noBtn.onclick = () => {
+                pendingFile = null;
+                confirmBox.style.display = 'none';
+                statusEl.textContent = 'Cancelled.';
+            };
+            </script>
+            </body></html>`;
+
+            res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+            return res.end(html)
+    }
 
     if (parsedUrl.pathname.startsWith('/skin/')) {
         const uuid = parsedUrl.pathname.replace('/skin/', '').replace(/-/g, '');
@@ -4308,18 +5262,18 @@ const webServer = http.createServer(async (req, res) => {
 
         try {
             const mojangRes = await fetch(`https://sessionserver.mojang.com/session/minecraft/profile/${uuid}`);
-            if (!mojangRes.ok) throw new Error("Mojang API failed or player not found");
+            if (!mojangRes.ok) throw new Error(`Mojang API failed or player not found`);
             
             const profile = await mojangRes.json();
             
             const texturesProp = profile.properties.find(p => p.name === 'textures');
-            if (!texturesProp) throw new Error("No textures found");
+            if (!texturesProp) throw new Error(`No textures found`);
 
             const decoded = JSON.parse(Buffer.from(texturesProp.value, 'base64').toString('utf-8'));
             const skinUrl = decoded.textures.SKIN.url;
 
             const skinRes = await fetch(skinUrl);
-            if (!skinRes.ok) throw new Error("Failed to download skin texture");
+            if (!skinRes.ok) throw new Error(`Failed to download skin texture`);
             
             const arrayBuffer = await skinRes.arrayBuffer();
             const buffer = Buffer.from(arrayBuffer);
@@ -4338,79 +5292,12 @@ const webServer = http.createServer(async (req, res) => {
         return;
     }
 
-    if (parsedUrl.pathname === '/files') {
-        if (parsedUrl.query.pw !== panelConfig.panelWebPassword) {
-            res.writeHead(401, { 'Content-Type': 'text/plain' });
-            return res.end("Unauthorized. Add ?pw=yourpassword to the URL.");
-        }
-
-        const serverDir = path.resolve(__dirname, panelConfig.panelServerDirectory);
-        const currentDir = parsedUrl.query.dir || '';
-        const targetDir = path.join(serverDir, currentDir);
-
-        if (!targetDir.startsWith(serverDir)) {
-            res.writeHead(403); return res.end("Forbidden");
-        }
-
-        let html = `
-        <html>
-        <head><title>Server Files</title>
-        <style>body { font-family: monospace; padding: 20px; } a { text-decoration: none; color: blue; } li { margin: 5px 0; }</style>
-        </head>
-        <body>
-        <h2>/${currentDir}</h2>
-        <ul>`;
-
-        if (currentDir !== '') {
-            const parent = currentDir.split('/').filter(p => p).slice(0, -1).join('/');
-            html += `<li><a href="/files?pw=${panelConfig.panelWebPassword}&dir=${parent}">.. (Go Back)</a></li>`;
-        }
-
-        try {
-            const files = fs.readdirSync(targetDir, { withFileTypes: true });
-            for (const file of files) {
-                const filePath = currentDir ? `${currentDir}/${file.name}` : file.name;
-                const display = file.isDirectory() ? `${file.name}/` : file.name;
-                
-                if (file.isDirectory()) {
-                    html += `<li><a href="/files?pw=${panelConfig.panelWebPassword}&dir=${filePath}">${display}</a></li>`;
-                } else {
-
-                    html += `<li><a href="/download?pw=${panelConfig.panelWebPassword}&file=${filePath}">${display}</a></li>`;
-                }
-            }
-        } catch (e) {
-            html += `<li>Error reading directory: ${e.message}</li>`;
-        }
-
-        html += `</ul></body></html>`;
-        res.writeHead(200, { 'Content-Type': 'text/html' });
-        res.end(html);
-        return;
-    }
-
-    if (parsedUrl.pathname === '/download') {
-        if (parsedUrl.query.pw !== panelConfig.panelWebPassword) {
-            res.writeHead(401); return res.end("Unauthorized");
-        }
-        
-        const serverDir = path.resolve(__dirname, panelConfig.panelServerDirectory);
-        const filePath = path.join(serverDir, parsedUrl.query.file);
-        
-        if (!filePath.startsWith(serverDir) || !fs.existsSync(filePath)) {
-            res.writeHead(404); return res.end("File not found");
-        }
-
-        res.writeHead(200, { 
-            'Content-Type': 'application/octet-stream',
-            'Content-Disposition': `attachment; filename="${path.basename(filePath)}"`
-        });
-        fs.createReadStream(filePath).pipe(res);
-        return;
-    }
-
     res.writeHead(404);
     res.end("Not Found");
+});
+
+wss.on(`error`, (err) => {
+    console.log(`[Error] WebSocket error`, err)
 });
 
 webServer.listen(panelConfig.panelWebPort, () => {
