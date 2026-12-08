@@ -1,9 +1,11 @@
 {
   "dependencies": {
     "@cookie-cms/renderer": "^2.1.2",
+    "@iarna/toml": "^2.2.5",
     "archiver": "^7.0.1",
     "discord.js": "^14.27.0",
     "dotenv": "^18.0.8",
+    "js-yaml": "^5.5.0",
     "mc-server-ping": "^1.0.0",
     "pidusage": "^4.1.0",
     "prismarine-nbt": "^2.8.0",

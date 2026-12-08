@@ -14,8 +14,10 @@ const archive2 = require(`yauzl`);
 const { finished } = require(`stream/promises`);
 const { features } = require(`process`);
 const crypto = require(`crypto`);
-// const toml = require(`@iarna/toml`);
-// const yaml = require(`js-yaml`);
+const { type } = require('os');
+const toml = require(`@iarna/toml`);
+const yaml = require(`js-yaml`);
+const { config } = require('dotenv');
 require(`dotenv`).config();
 
 const defaultChatSyncConfig = {
@@ -135,6 +137,7 @@ let fileMenuState = {
     isShowingPopup: false,
     pendingDownload: null
 };
+
 let playerMenuState = {
     action: null,
     players: [],
@@ -143,6 +146,9 @@ let playerMenuState = {
     pendingConfirm: null,
     isShowingPopup: false
 };
+let inventoryRefreshTimer = null;
+let inventoryRefreshActive = false;
+
 
 let isBackingUp = false;
 let isRestoringPlayerData = false;
@@ -1286,12 +1292,203 @@ async function refreshBackupMenu() {
 
 
 
+let fileEditState = {
+    active: false,
+    filename: null,
+    filePath: null,
+    format: null,
+    entries: [],
+    page: 0,
+    mode: null,
+    editing: null,
+    pendingDelete: null,
+    addKey: null,
+    error: null,
+    notice: null,
+}
+
+function serializeTomlValue(value) {
+    if (typeof value === `string`) {
+        return JSON.stringify(value);
+    }
+
+    if (typeof value === `number`) {
+        return Number.isFinite(value) ? String(value) : `0`;
+    }
+
+    if (typeof value === `boolean`) {
+        return value ? `true` : `false`;
+    }
+
+    if (value === null) {
+        throw new Error(`"Null" is not valid in TOML`);
+    }
+
+    if (typeof value === `object`) {
+        throw new Error(`Nested objects are not supported with the built in editor.`);
+    }
+    return JSON.stringify(String(value));
+}
+
+function setDeepValue(obj, path, value) {
+    let cur = obj;
+    for (let i=0; i<path.length-1; i++) {
+        const seg = path[i];
+        const next = path[i+1];
+        const isIndex = typeof next === `string` && next.startsWith(`[`);
+        if (isIndex) {
+            const idx = parseInt(next.slice(1, -1), 10);
+            if (!Array.isArray(cur[seg])) cur[seg] = [];
+            if (i+1 === path.length-1) {
+                cur[seg][idx] = value;
+                return;
+            }
+            cur = cur[seg][idx];
+            i++;
+        } else {
+            if (typeof cur[seg] !== `object` || cur[seg] === null) cur[seg] = {};
+            if (i+1 === path.length-1) {
+                cur[seg] = value;
+                return;
+            }
+            cur = cur[seg]
+        }
+    }
+    cur[path[path.length-1]] = value;
+}
+
+function coerceValue(newInput, originalValue) {
+    const trimmed = newInput.trim();
+
+    if (typeof originalValue === `number`) {
+        const n = Number(trimmed);
+        if (!Number.isFinite(n)) throw new Error(`Expected number, got "${newInput}"`);
+        return n;
+    }
+
+    if (typeof originalValue === `boolean`) {
+        if (trimmed === `true`) return true;
+        if (trimmed === `false`) return false;
+        throw new Error(`Expected boolean (true/false), got "${newInput}"`);
+    }
+
+    if (originalValue === null) {
+        if (trimmed === `null`) return null;
+        return newInput;
+    }
+
+    return newInput;
+}
+
+function renderFileEditor() {
+    const s = fileEditState;
+    let prompt = `[ ${s.filename} ]\n`;
+    prompt += `------------------------\n`;
+    if (s.error) {
+        prompt += `[ Error ] ${s.error}\n\n`
+        s.error = null;
+    }
+
+    if (s.notice) {
+        prompt += `[ Saved ] ${s.notice}\n\n`;
+        s.notice = null;
+    }
+
+    const start = s.page * CONFIG_ITEMS_PER_PAGE;
+    const end = start + CONFIG_ITEMS_PER_PAGE;
+    const slice = s.entries.slice(start, end);
+
+    if (slice.length === 0) {
+        prompt += `No keys found\n`;
+    } else {
+        slice.forEach((entry, i) => {
+            const n = String(start+i+1).padStart(2,`0`);
+            const val = String(entry.value).replace(/\n/g, `\\n`).slice(0, 60);
+            prompt += `[${n}] ${entry.key} = ${val}\n`;
+        });
+    }
+
+    const totalPages= Math.max(1, Math.ceil(s.entries.length / CONFIG_ITEMS_PER_PAGE));
+    prompt += `\nPage ${s.page+1}/${totalPages}\n`;
+    prompt += `[A] New key | [X] Delete key\n`;
+    prompt += `[N] Next | [P] Prev | [Q] Back`;
+    return safeCodeBlock(prompt, 3900, `ini`);
+}
+
+function renderEditFieldMenu() {
+    const s = fileEditState;
+    const entry = s.editing;
+    let prompt = `[ Edit ]\n`;
+    prompt += `------------------------\n`;
+    prompt += `File: ${s.filename}\n`;
+    prompt += `Key: ${entry.key}\n`;
+    prompt += `Current value: ${String(entry.value).slice(0, 100)}\n`;
+    prompt += `Type: ${typeof entry.value}\n\n`;
+    if (s.error) {
+        prompt += `[ Error ] ${s.error}\n\n`;
+        s.error = null;
+    }
+    prompt += `Enter the new value:\n`;
+    prompt += `[Q] Back`;
+    return safeCodeBlock(prompt, 3900, `ini`);
+}
+
+function renderAddKeyMenu() {
+    let prompt = `[ ${fileEditState.filename} ]\n------------------------\n`;
+    prompt += `Enter the name for the new key (dotted path works):\n\n`;
+    if (fileEditState.error) {prompt += `[ Error ] ${fileEditState.error}\n\n`; fileEditState.error = null;}
+    prompt += `[Q] Cancel`;
+    return safeCodeBlock(prompt, 3900, `ini`);
+}
+
+function renderAddValueMenu() {
+    let prompt = `[ ${fileEditState.filename} ]\n------------------------\n`;
+    prompt += `Key: ${fileEditState.addKey}\n`;
+    prompt += `Enter a value for this key:\n\n`;
+    if (fileEditState.error) {prompt += `[ Error ] ${fileEditState.error}\n\n`; fileEditState.error = null;}
+    prompt += `[Q] Cancel`
+    return safeCodeBlock(prompt, 3900, `ini`);
+}
+
+function renderDeleteSelectMenu() {
+    let prompt = `[ ${fileEditState.filename} ]\n------------------------\n`;
+    prompt += `Enter the number of the key to delete:\n\n`;
+    const start = fileEditState.page*CONFIG_ITEMS_PER_PAGE;
+    fileEditState.entries.slice(start, start + CONFIG_ITEMS_PER_PAGE).forEach((e, i) => {
+        prompt += `[${String(start+i+1).padStart(2, `0`)}] ${e.key}\n`;
+    });
+    if (fileEditState.error) {prompt += `\n[ Error ] ${fileEditState.error}\n`; fileEditState.error = null;}
+    prompt += `\n[N] Next | [P] Prev | [Q] Cancel`;
+    return safeCodeBlock(prompt, 3900, `ini`);
+}
+
+function renderDeleteConfirmMenu(entry) {
+    let prompt = `[ Confirm delete ]\n------------------------\n`;
+    prompt += `File: ${fileEditState.filename}\n`;
+    prompt += `Key: ${entry.key}\n`;
+    prompt += `Value: ${String(entry.value).slice(0, 100)}\n\n`
+    prompt += `Confirm deletion of ${entry.key}\n\n[Y/n]`
+    return safeCodeBlock(prompt, 3900, `ini`);
+}
+
+function parseKeyPath(string) {
+    const out = [];
+    const re = /([^.[\]]+)|(\[\d+\])/g;
+    let m;
+    while((m=re.exec(string)) !== null) {
+        out.push(m[1] ?? m[2]);
+    }
+    return out;
+}
+
 async function refreshFileMenu() {
     readConfigs();
-    if (!panelConfig.panelFilesChannelId || !panelConfig.panelFilesMessageId) return;
-    if (fileMenuState.pendingDelete) return;
-    if (fileMenuState.isShowingPopup) return; 
-    if (fileMenuState.action) return;
+    if (!panelConfig.panelFilesChannelId ||
+        !panelConfig.panelFilesMessageId ||
+        fileMenuState.pendingDelete || 
+        fileMenuState.isShowingPopup ||
+        fileMenuState.action ||
+        fileEditState.active) return;
 
     const channel = client.channels.cache.get(panelConfig.panelFilesChannelId);
     if (!channel) return;
@@ -1307,158 +1504,262 @@ async function refreshFileMenu() {
     }
 }
 
-// function detectConfigFormat(fileName) {
-//     const lower = fileName.toLowerCase();
-//     if (lower.endsWith(`.json`)) return `json`;
-//     if (lower.endswith(`.toml`)) return `toml`;
-//     if (lower.endsWith(`.yml`) || lower.endswith(`.yaml`)) return `yaml`;
-//     if (lower.endswith(`.properties`) || lower.endswith(`.conf`) || lower.endswith(`.cfg`)) return properties;
-//     return text;
-// }
+function detectConfigFormat(fileName) {
+    const lower = fileName.toLowerCase();
+    if (lower.endsWith(`.json`)) return 'json';
+    if (lower.endsWith(`.toml`)) return 'toml';
+    if (lower.endsWith(`.yml`) || lower.endsWith(`.yaml`)) return 'text';
+    if (lower.endsWith(`.properties`) || lower.endsWith(`.conf`) || lower.endsWith(`.cfg`)) return 'properties';
+    return 'text';
+}
 
-// function flattenObject(obj, prefix = [], out = []) {
-//     for (const [k, v] of Object.entries(obj)) {
-//         const path = [...prefix, k];
-//         if (v && typeof v === `object` && !Array.isArray(v)) {
-//             flattenObject(v, path, out);
-//         } else if (Array.isArray(v)) {
-//             v.forEach((item, i) => {
-//                 if (item && typeof item === `object`) {
-//                     flattenObject(item, [...path, `[${i}]`], out);
-//                 } else {
-//                     out.push({path: [...path, `[${i}]`], value: item});
-//                 }
-//             });
-//         } else {
-//             out.push({path, value: v});
-//         }
-//     }
-//     return out;
-// }
+function flattenObject(obj, prefix = [], out = []) {
+    for (const [k, v] of Object.entries(obj)) {
+        const path = [...prefix, k];
+        if (v && typeof v === `object` && !Array.isArray(v)) {
+            flattenObject(v, path, out);
+        } else if (Array.isArray(v)) {
+            v.forEach((item, i) => {
+                if (item && typeof item === `object`) {
+                    flattenObject(item, [...path, `[${i}]`], out);
+                } else {
+                    out.push({path: [...path, `[${i}]`], value: item});
+                }
+            });
+        } else {
+            out.push({path, value: v});
+        }
+    }
+    return out;
+}
 
-// function pathToKey(path) {
-//     return path.reduce((acc, seg, i) => {
-//         if (i === 0) return seg;
-//         if (seg.startsWith(`[`)) return acc+seg;
-//         return acc + `.` + seg;
-//     }, ``);
-// }
+function pathToKey(path) {
+    return path.reduce((acc, seg, i) => {
+        if (i === 0) return seg;
+        if (seg.startsWith(`[`)) return acc+seg;
+        return acc + `.` + seg;
+    }, ``);
+}
 
-// function parseConfigFile(fileName, content) {
-//     const format = detectConfigFormat(fileName);
-//     if (format === `json`) {
-//         const data = JSON.parse(content);
-//         return flattenObject(data).map(e => ({
-//             key: pathToKey(e.path),
-//             value: e.value,
-//             path: e.path,
-//             rawValue: JSON.stringify(e.value)
-//         }));
-//     }
-//     if (format === `toml`) {
-//         const data = toml.parse(content);
-//         return flattenObject(data || {}).map(e => ({
-//             key: pathToKey(e.path),
-//             value: e.value,
-//             path: e.path,
-//             rawValue: JSON.stringify(e.value)
-//         }));
-//     }
+function parseConfigFile(fileName, content) {
+    const format = detectConfigFormat(fileName);
+    if (format === `json`) {
+        const data = JSON.parse(content);
+        return flattenObject(data).map(e => ({
+            key: pathToKey(e.path),
+            value: e.value,
+            path: e.path,
+            rawValue: JSON.stringify(e.value)
+        }));
+    }
+    if (format === `toml`) {
+        const data = toml.parse(content);
+        return flattenObject(data || {}).map(e => ({
+            key: pathToKey(e.path),
+            value: e.value,
+            path: e.path,
+            rawValue: JSON.stringify(e.value)
+        }));
+    }
 
-//     if (format === `yaml`) {
-//         const data = yaml.load(content);
-//         return flattenObject(data || {}).map(e => ({
-//             key: pathToKey(e.path),
-//             value: e.value,
-//             path: e.path,
-//             rawValue: JSON.stringify(e.value)
-//         }));
-//     }
+    if (format === `yaml`) {
+        const data = yaml.load(content);
+        return flattenObject(data || {}).map(e => ({
+            key: pathToKey(e.path),
+            value: e.value,
+            path: e.path,
+            rawValue: JSON.stringify(e.value)
+        }));
+    }
 
-//     if (format === `properties`) {
-//         const entries = [];
-//         content.split(/\r?\n/).forEach((line) => {
-//             const sep = line.search(/[=:]/);
-//             if (sep === -1) return;
-//             if (line.trim().startsWith(`#`) || line.trim().startsWith(`!`)) return;
-//             const key = line.slice(0, sep).trim();
-//             const value = line.slice(sep+1).trim();
-//             if (!key) return;
-//             entries.push({key, value, rawValue: value});
-//         });
-//         return entries;
-//     }
-//     return [{key: `(whole file)`, value: content, rawValue: content}];
-// }
+    if (format === `properties`) {
+        const entries = [];
+        content.split(/\r?\n/).forEach((line) => {
+            const sep = line.search(/[=:]/);
+            if (sep === -1) return;
+            if (line.trim().startsWith(`#`) || line.trim().startsWith(`!`)) return;
+            const key = line.slice(0, sep).trim();
+            const value = line.slice(sep+1).trim();
+            if (!key) return;
+            entries.push({key, value, path: [key], rawValue: value});
+        });
+        return entries;
+    }
+    return [{key: `(whole file)`, value: content, rawValue: content}];
+}
 
-// function writeValueToFile(format, originalText, keyPath, newValue) {
-//     if (format === `properties`) {
-//         const lines = originalText.split(/\r?\n/);
-//         const keyStr = pathToKey(keyPath);
-//         for (let i=0; i<lines.length; i++) {
-//             const line = lines[i];
-//             if (line.trim().startsWith(`#`) || line.trim().startsWith(`!`)) continue;
-//             const sep = line.search(/[=:]/);
-//             if (sep === -1) continue;
-//             const k = line.slice(0, sep).trim();
-//             if (k === keyStr) {
-//                 lines[i] = `${String(newValue)}`;
-//                 return lines.join(`\n`);
-//             }
-//         }
-//         throw new Error(`Key not found: ${keyStr}`);
-//     }
+function writeValueToFile(format, originalText, keyPath, newValue) {
+    if (format === `properties`) {
+        const lines = originalText.split(/\r?\n/);
+        const keyStr = pathToKey(keyPath);
+        for (let i=0; i<lines.length; i++) {
+            const line = lines[i];
+            if (line.trim().startsWith(`#`) || line.trim().startsWith(`!`)) continue;
+            const sep = line.search(/[=:]/);
+            if (sep === -1) continue;
+            const k = line.slice(0, sep).trim();
+            if (k === keyStr) {
+                lines[i] = `${k}=${String(newValue)}`;
+                return lines.join(`\n`);
+            }
+        }
+        throw new Error(`Key not found: ${keyStr}`);
+    }
 
-//     if (format === `toml`) {
-//         const lines = originalText.split(/\r?\n/);
-//         const targetSection = keyPath.slice(0, -1).join(`.`);
-//         const targetKey = keyPath[keyPath.length, -1];
-//         let currentSection = ``;
+    if (format === `toml`) {
+        const lines = originalText.split(/\r?\n/);
+        const targetSection = keyPath.slice(0, -1).join(`.`);
+        const targetKey = keyPath[keyPath.length-1];
+        let currentSection = ``;
 
-//         for (let i = 0; 1 < lines.length; i++) {
-//             const line = lines[i];
-//             const sectionMatch = line.match(/^\s*\[([^\]]+)\]/);
-//             if (sectionMatch) {
-//                 currentSection = sectionMatch[1].trim();
-//                 continue;
-//             }
-//             if (currentSection !== targetSection) continue;
+        for (let i=0; i<lines.length; i++) {
+            const line = lines[i];
+            const sectionMatch = line.match(/^\s*\[([^\]]+)\]/);
+            if (sectionMatch) {
+                currentSection = sectionMatch[1].trim();
+                continue;
+            }
+            if (currentSection !== targetSection) continue;
 
-//             const kvMatch = line.match(/^(\s*)([A-Za-z0-9_\-]+)\s*=\s*(.+)$/);
-//             if (!kvMatch) continue;
-//             if (kvMatch[2] !== targetKey) continue;
+            const kvMatch = line.match(/^(\s*)([A-Za-z0-9_\-]+)\s*=\s*(.+)$/);
+            if (!kvMatch) continue;
+            if (kvMatch[2] !== targetKey) continue;
 
-//             const serialized = serializeTomlValue(newValue);
-//             lines[i] = `${kvMatch[1]}${targetKey} = ${serialized}`;
-//             return lines.join(`\n`);
-//         }
-//         throw new Error(`Key not found in toml: ${pathToKey(keyPath)}`);
-//     }
+            const serialized = serializeTomlValue(newValue);
+            lines[i] = `${kvMatch[1]}${targetKey} = ${serialized}`;
+            return lines.join(`\n`);
+        }
+        throw new Error(`Key not found in toml: ${pathToKey(keyPath)}`);
+    }
 
-//     if (format === `yaml`) {
-//         const lines = originalText.split(/\r?\n/);
-//         const targetIndent = keyPath.length - 1 * 2
-//         let depth = -1;
-//         let foundPath = [];
+    if (format === `yaml`) {
+        // const lines = originalText.split(/\r?\n/);
+        // const targetIndent = keyPath.length - 1 * 2
+        // let depth = -1;
+        // let foundPath = [];
 
-//         for (let i=0; i<lines.length; i++) {
-//             const line = lines[i];
-//             if (!line.trim() || line.trim().startsWith(`#`)) continue;
-//             const indent = line.match(/^\s*/)[0].length;
-//             const depth = Math.floor(indent/2);
-//             const kvMatch = line.match(/^(\s*)([^:]+):\s*(.*)$/);
-//             if (!kvMatch) continue;
-//         }
-//         throw new Error(`yaml will be reserialized for editing`);
-//     }
+        // for (let i=0; i<lines.length; i++) {
+        //     const line = lines[i];
+        //     if (!line.trim() || line.trim().startsWith(`#`)) continue;
+        //     const indent = line.match(/^\s*/)[0].length;
+        //     const depth = Math.floor(indent/2);
+        //     const kvMatch = line.match(/^(\s*)([^:]+):\s*(.*)$/);
+        //     if (!kvMatch) continue;
+        // }
+        throw new Error(`yaml is not supported currently.`);
+    }
 
-//     if (format === `json`) {
-//         const data = JSON.parse(originalText);
-//         setDeepValue(data, keyPath, newValue);
-//         return JSON.stringify(data, null, 2);
-//     }
-//     throw new Error(`Format "${format}" cannot be edited`)
-// }
+    if (format === `json`) {
+        const data = JSON.parse(originalText);
+        setDeepValue(data, keyPath, newValue);
+        return JSON.stringify(data, null, 2);
+    }
+    throw new Error(`Format "${format}" cannot be edited`)
+}
+
+function deleteValueFromFile(format, originalText, keyPath) {
+    if (format === `properties`) {
+        const lines = originalText.split(/\r?\n/);
+        const keyStr = pathToKey(keyPath);
+        const kept = lines.filter(line => {
+            if (line.trim().startsWith(`#`) || line.trim(). startsWith(`!`)) return true;
+            const sep = line.search(/[=:]/);
+            if (sep === -1) return true;
+            return line.slice(0, sep).trim() !== keyStr;
+        });
+        return kept.join(`\n`);
+    }
+
+    if (format === `json`) {
+        const data = toml.parse(originalText);
+        deleteDeepValue(data, keyPath);
+        return toml.stringify(data);
+    }
+    throw new Error(`Format "${format}" does not support deleting keys with this editor.`);
+}
+
+function deleteDeepValue(obj, path) {
+    let cur = obj;
+    for (let i=0; i<path.length; i++) {
+        const seg = path[i];
+        const next = path[i+1];
+        if (typeof next === `string` && next.startsWith(`[`)) {
+            const idx = parseInt(next.slice(1, -1), 10);
+            if (!Array.isArray(cur[seg]) || idx >= cur[seg].length) return;
+            cur = cur[seg][idx];
+            i++;
+        } else {
+            if (typeof cur[seg] !== `object` || cur[seg] === null) return;
+            cur = cur[seg];
+        }
+    }
+    const last = path[path.length-1];
+    if (typeof last === `string` && last.startsWith(`[`)) {
+        const idx = parseInt(last.slice(1, -1), 10);
+        if (!Array.isArray(cur)) cur.slice(idx, 1);
+    } else {
+        delete cur[last];
+    }
+}
+
+function addValueToFile(format, originalText, keyPath, value) {
+    if (format === `properties`) {
+        const keyStr = pathToKey(keyPath);
+        const newline = originalText.includes(`\r\n`) ? `\r\n` : `\n`;
+        const suffix = originalText.endsWith(newline) || originalText === `` ? `` : newline;
+        return originalText+suffix+`${keyStr}=${String(value)}${newline}`;
+    }
+
+    if (format === `json`) {
+        const data = JSON.parse(originalText);
+        setDeepValue(data, keyPath, value);
+        return JSON.stringify(data, null, 2);
+    }
+
+    if (format === `toml`) {
+        const data = toml.parse(originalText);
+        setDeepValue(data, keyPath, value);
+        return toml.stringify(data);
+    }
+    throw new Error(`Format "${format}" does not support adding keys in this editor.`);
+}
+
+function addTomlKey(originalText, keyPath, value) {
+    const lines = originalText.split(/\r?\n/);
+    const section = keyPath.slice(0, -1).join(`.`);
+    const key = keyPath[keyPath.length-1];
+    const serialized = serializeTomlValue(value);
+
+    if (!section) {
+        let insertAt = lines.length;
+        for (let i=0; i<lines.length; i++) {
+            if (/^\s*\[/.test(lines[i])) {insertAt = i; break;}
+        }
+        lines.splice(insertAt, 0, `${key} = ${serialized}`);
+        return lines.join(`\n`);
+    }
+
+    let sectionStart = -1;
+    let sectionEnd = lines.length;
+    for (let i=0; i<lines.length; i++) {
+        const m = lines[i].match(/^\s*\[([^\]]+)\]\s*$/);
+        if (!m) continue;
+        if (m[1].trim() === section) {
+            sectionStart = i;
+            for (let j=i+1; j<lines.length; j++) {
+                if (/^s*\[/.test(lines[j])) {sectionEnd = j; break; }
+            }
+            break;
+        }
+    }
+
+    if (sectionStart === -1) {
+        lines.push(``, `[${section}]`, `${key} = ${serialized}`);
+    } else {
+        lines.splice(sectionEnd, 0, `${key} = ${serialized}`);
+    }
+    return lines.join(`\n`);
+}
 
 function loadFiles() {
     const serverDir = path.resolve(__dirname, panelConfig.panelServerDirectory);
@@ -1611,15 +1912,15 @@ function getDownloadBaseUrl() {
 }
 
 function renderFileOperationConfirm(filename) {
-    // const format = detectConfigFormat(filename);
-    // const canEdit = format !== `text`;
+    const format = detectConfigFormat(filename);
+    const canEdit = format !== `text`;
 
     let prompt = `[ Choose operation ]\n`
     prompt += `------------------------\n`
     prompt += `File: ${filename}\n`
     prompt += `Path: /${fileMenuState.currentDir}${filename}\n\n`
     prompt += `[D] Download\n`;
-    // if (canEdit) prompt += `[E] Edit file (${format})`;
+    if (canEdit) prompt += `[E] Edit file (${format})\n`;
     prompt += `[Q] Back`;
 
     return safeCodeBlock(prompt, 3900, `ini`);
@@ -1706,6 +2007,23 @@ async function cleanupStaleLinkMessages() {
 //     const parsedData = await nbt.parse(buffer);
 //     return parsedData.parsed
 // }
+
+async function refreshInventoryView(menuMsg, player) {
+    if (inventoryRefreshActive) return;
+    inventoryRefreshActive = true;
+    try {
+        const invText = await getPlayerInventory(player);
+        let prompt = `[ Inventory of ${player.username} ]\n`;
+        prompt += `------------------------\n`;
+        prompt += invText+`\n`;
+        prompt += `[Q] Back\n`;
+        await menuMsg.edit(safeCodeBlock(prompt, 2000, `ini`));
+    } catch(err) {
+        console.error(`Inventory refresh failed: `, err);
+    } finally {
+        inventoryRefreshActive = false;
+    }
+}
 
 const resolvedNamesCache = new Map();
 
@@ -1922,7 +2240,7 @@ async function renderPlayerInfo(player) {
     }
 
     prompt += `[D] Restore player data`
-    prompt += `\n[I] Inventory | [R] Refresh\n`;
+    prompt += `\n[I] Inventory\n`;
     prompt += `[K] Kick | [B] Ban | [Q] Quit`;
     
     return safeCodeBlock(prompt, 2000, `ini`);
@@ -2403,6 +2721,7 @@ function renderRestoreConfirm(player, backupName) {
 
 
 
+
 const configMenuFiles = [
     { id: `serverProperties`, name: `server.properties` },
     { id: `chatSync`, name: `chatsync-config.json` },
@@ -2529,19 +2848,20 @@ function renderConfigMenu() {
 function renderSelectedConfigMenu(file) {
     if (configMenuState.error) {
         return safeCodeBlock(
-            `[ Config error ]\n\n` +
-            `${configMenuState.error}\n\n` +
+            `[ Error ]\n\n` +
+            `${configMenuState.error}\n\n`+
             `[Q] Quit`,
-            3900,
-            `ini`
+            3900, `ini`
         );
     }
 
+    configMenuState.entries = configMenuState.entries.filter(
+        e => e && typeof e === `object` && typeof e.key === `string`
+    );
+
     const entries = configMenuState.entries;
-
-    const start = configMenuState.page * CONFIG_ITEMS_PER_PAGE;
-    const end = start + CONFIG_ITEMS_PER_PAGE;
-
+    const start = configMenuState.page*CONFIG_ITEMS_PER_PAGE;
+    const end = start+CONFIG_ITEMS_PER_PAGE;
     const currentEntries = entries.slice(start, end);
 
     let prompt = `[ ${file.name} ]\n`;
@@ -2576,10 +2896,24 @@ function renderSelectedConfigMenu(file) {
 }
 
 function renderConfigEditMenu(file, entry, error = null) {
+    console.log(`[renderConfigEditMenu] file=${JSON.stringify(file?.name)} entry=${JSON.stringify(entry?.key)} entryIsNull=${entry === null} entryIsUndef=${entry === undefined}`);
+    if (!file) {
+        console.error(`[ Error ] Selected config file is null. Filename=`, file?.name);
+    }
+    if (!entry) {
+        console.error(`[ Error ] Selected config entry is null. Filename=`,file?.name);
+        return safeCodeBlock(`[ Error ]\n\nNo field selected\n\n[Q] Back`, 3900, `ini`)
+    }
+
+
     let prompt = `[ Edit value ]\n`;
     prompt += `------------------------\n`;
     prompt += `File: ${file.name}\n`;
-    prompt += `Setting: ${entry.key}\n`;
+    if (entry.key) {
+        prompt += `Setting: ${entry.key}\n`;
+    } else {
+        prompt += `Setting cannot be displayed now`
+    }
     prompt += `Current value: ${formatConfigValue(entry.key, entry.value)}\n\n`;
 
     if (error) {
@@ -2703,6 +3037,101 @@ async function initConfigMenu() {
         console.error('Failed to send config menu:', err);
     }
 }
+
+
+
+
+// Help
+
+
+
+let helpMenuState = {
+    category: null,
+    subcategory: null,
+    page: 0,
+};
+
+const HELP = {
+    panel: {
+        title: `Panel`,
+        desc: `Server management`,
+        subcategories: {
+            console: {
+                title: `Server console`,
+                entries: [
+                    {key: `!start`, desc: `Starts the server (set start command to start the process in panel-config.json if experiencing issues.)`},
+                    {key: `!stop`, desc: `Stops the server (note: the stop command set in panel-config.json is run, then using SIGTERM signal can be configured after a certain timeout.)`},
+                    {key: `!restart`, desc: `Restarts the server, stops first, then starts after stop.`},
+                    {ley: `!kill`, desc: `Uses SIGKILL to force stop the server, can cause corruption, should only be used is the process is frozen.`},
+                    {key: `!status`, desc: `Returns the status of the server (offline or online)`},
+                    {key: `!save`, desc: `Saves the server world.`},
+                    {key: `!clear`, desc: `Clears the console output.`},
+                    {key: `!send <msg>`, desc: `Sends a message in server chat, same as /say.`},
+                ],
+            },
+
+            dashboard: {
+                title: `View server status and players`,
+                entries: [
+                    {key: `Viewing status`, desc: `Shows server status, uptime, player count, and player list (if not hidden)`},
+                ],
+            },
+
+            schedules: {
+                title: `Scheduling features to be added`,
+                entries: [
+                    {key: `Features to be added`, desc: `TBA`},
+                ],
+            },
+
+            backups: {
+                title: `Server backup manager`,
+                entries : [
+                    {key: `Creating a backup rule`, desc: `Type "c" in the backups menu, then follow the prompts.`},
+                    {key: `Deleting a backup rule`, desc: `Type "d" followed by the number of the backup rule to be deleted.`},
+                    {key: `Manually running a backup rule`, desc: `Type the number of the backup rule you wish to run, then confirm by typing "y"`},
+                    {key: `Scheduling a backup rule to run`, desc: `Scheduling features to be added.`},
+                    {key: `Restoring a backup`, desc: `Restoring backups to be added, for now, you have to extract the .zip backup file and place it in the server directory.`},
+                ],
+            },
+
+            players: {
+                title: `Manage players`,
+                entries :[
+                    {key: `Viewing a player's info`, desc: `Select the number of the player to view.`},
+                    {key: `Viewing a player's inventory`, desc: `Type "i" after selecting the player. Note that the inventory updates are not instant and may not reflect the player's inventory at the current time.`},
+                    {key: `Kicking or banning a player`, desc: `Use the option for kick or ban. (server has to be online)`},
+                    {key: `Restoring a player's data`, desc: `Restores from any backup, server has to be stopped before restoring.`},
+                ],
+            },
+
+            files: {
+                tltle: `Manage files`,
+                entries: [
+                    {key: `Selecting a file`, desc: `Type the number of the file on the left of its name.`},
+                    {key: `Deleting a file`, desc: `Type "d" followed by the number of the file.`},
+                    {key: `Renaming a file`, desc: `Type "r" followed by the number of the file.`},
+                    {key: `Navigating the filesystem`, desc: `Use the number of the folder to enter them, and "b" to go up one stage.`},
+                    {key: `Editing a supported file format`, desc: `Type "e" after selecting the files, then use the number to select the config key to edit, or add or delete keys.`},
+                    {key: `Downloading a file`, desc: `Type "d" after selecting the file to download.`},
+                    {key: `Uploading a file`, desc: `Type "u" in the directory you wish to upload to.`},
+                    {key: `Invalidating a download or upload link`, desc: `Delete the message with the link in the channel to invalidate the link.`},
+                ],
+            },
+
+            config: {
+                title: `Editing configs`,
+                entries: [
+                    {key: `Editing server.properties`, desc: `Select server.properties from the list`},
+                    {key: `Editing panel-config.json`, desc: `Select panel-config.json from the list`},
+                    {key: `Locking server directory in panel config`, desc: `Set "lockServerDirectory = true (you will not be able to set it back to false once set through Discord.)`},
+                    {key: `Editing chatsync-config.json`, desc: `Select chatsync-config.json from the list`},
+                ]
+            }
+        }
+    }
+}
+
 
 
 
@@ -3573,38 +4002,38 @@ client.once('clientReady', async () => {
                     return menuMsg.edit(renderBackupConfigMenu());
                 }
 
-                    const deleteMatch = input.match(/^d(\d+)$/i);
+                const deleteMatch = input.match(/^d(\d+)$/i);
 
-                    if (deleteMatch) {
-                        backupMenuState.rules = loadBackupRules();
+                if (deleteMatch) {
+                    backupMenuState.rules = loadBackupRules();
 
-                        const ruleNumber = Number(deleteMatch[1]);
-                        const rule = backupMenuState.rules[ruleNumber - 1];
+                    const ruleNumber = Number(deleteMatch[1]);
+                    const rule = backupMenuState.rules[ruleNumber - 1];
 
-                        if (!rule) {
-                            backupMenuState.isShowingPopup = true;
-
-                            return menuMsg.edit(
-                                safeCodeBlock(`[ ERROR ]\nInvalid backup rule number.`, 2000, 'ini')
-                            );
-                        }
-
-                        backupMenuState.pendingDelete = rule;
+                    if (!rule) {
                         backupMenuState.isShowingPopup = true;
 
-                        return menuMsg.edit(renderBackupDeleteConfirmMenu(rule));
+                        return menuMsg.edit(
+                            safeCodeBlock(`[ ERROR ]\nInvalid backup rule number.`, 2000, 'ini')
+                        );
                     }
 
-                if (backupMenuState.pendingConfirm) {
-                    if (firstChar === 'Y') {
-                        const rule = backupMenuState.pendingConfirm;
+                    backupMenuState.pendingDelete = rule;
+                    backupMenuState.isShowingPopup = true;
 
-                        backupMenuState.pendingConfirm = null;
-                        backupMenuState.isShowingPopup = true;
+                    return menuMsg.edit(renderBackupDeleteConfirmMenu(rule));
+                }
 
-                        await menuMsg.edit(
-                            safeCodeBlock(
-                                `[ BACKUP:RUNNING ]\n\nStarting backup for: ${rule.name}...`,
+            if (backupMenuState.pendingConfirm) {
+                if (firstChar === 'Y') {
+                    const rule = backupMenuState.pendingConfirm;
+
+                    backupMenuState.pendingConfirm = null;
+                    backupMenuState.isShowingPopup = true;
+
+                    await menuMsg.edit(
+                        safeCodeBlock(
+                                `[ Backup: running ]\n\nStarting backup for: ${rule.name}...`,
                                 3900,
                                 'ini'
                             )
@@ -3765,9 +4194,9 @@ client.once('clientReady', async () => {
                     if (rule) {
                         backupMenuState.pendingConfirm = rule;
                         backupMenuState.isShowingPopup = true;
-                        await menuMsg.edit(safeCodeBlock(`[ BACKUP:INFO ]\n\nAre you sure you want to run ${rule.name}?\n\n[Y/n]`, 3900, 'ini'));
+                        await menuMsg.edit(safeCodeBlock(`[ BACKUP:INFO ]\n\nAre you sure you want to run ${rule.name}?\n\n[Y/n]`, 3900, `ini`));
                     } else {
-                        await menuMsg.edit(safeCodeBlock(`[ ERROR ]\nInvalid backup rule number.`, 3900, 'ini'));
+                        await menuMsg.edit(safeCodeBlock(`[ ERROR ]\nInvalid backup rule number.`, 3900, `ini`));
                     }
                     return;
                 }
@@ -3779,6 +4208,11 @@ client.once('clientReady', async () => {
                 const firstChar = input.charAt(0).toUpperCase();
                 
                 await Message.delete().catch(() => {});
+
+                if (playerMenuState.action !== `INVENTORY` && inventoryRefreshTimer) {
+                    clearInterval(inventoryRefreshTimer);
+                    inventoryRefreshTimer = null;
+                }
 
                 if (!panelConfig.panelPlayersMessageId) return;
                 const channel = client.channels.cache.get(panelConfig.panelPlayersChannelId);
@@ -3858,10 +4292,10 @@ client.once('clientReady', async () => {
                     return;
                 }
 
-                if (playerMenuState.action === 'VIEWING') {
+                if (playerMenuState.action === `VIEWING`) {
                     const player = playerMenuState.selectedPlayer;
                     
-                    if (lowerInput === 'q') {
+                    if (lowerInput === `q`) {
                         playerMenuState.action = null;
                         playerMenuState.selectedPlayer = null;
                         return menuMsg.edit(renderPlayerMenu());
@@ -3877,29 +4311,40 @@ client.once('clientReady', async () => {
                         return menuMsg.edit(renderRestoreMenu(player));
                     }
 
-                    if (lowerInput === 'r') {
+                    if (lowerInput === `r`) {
                         const infoText = await renderPlayerInfo(player);
                         return menuMsg.edit(infoText);
                     }
 
-                    if (lowerInput === 'i') {
+                    if (lowerInput === `i`) {
                         playerMenuState.action = 'INVENTORY';
                         const invText = await getPlayerInventory(player);
                         let prompt = `[ Inventory of ${player.username} ]\n`;
                         prompt += `-------------------------\n`;
                         prompt += invText + `\n`;
                         prompt += `[Q] Back`;
-                        return menuMsg.edit(safeCodeBlock(prompt, 2000, 'ini'));
+                        await menuMsg.edit(safeCodeBlock(prompt, 2000, 'ini'));
+
+                        if (inventoryRefreshTimer) clearInterval(inventoryRefreshActive);
+                        inventoryRefreshTimer = setInterval(() => {
+                            if (playerMenuState.action !== `INVENTORY` || playerMenuState.selectedPlayer !== player) {
+                                clearInterval(inventoryRefreshTimer);
+                                inventoryRefreshTimer = null;
+                                return;
+                            }
+                            refreshInventoryView(menuMsg, player);
+                        }, 10000);
+                        return;
                     }
 
-                    if (['k', 'b'].includes(lowerInput)) {
+                    if (lowerInput === `k` || lowerInput === `b`) {
                         if (!mcProcess) {
                             return menuMsg.edit(safeCodeBlock(`[ Error ]\nServer is offline.`, 3900, 'ini'));
                         }
 
-                        if (lowerInput === 'k') {
+                        if (lowerInput === `k`) {
                             mcProcess.stdin.write(`kick ${player.username}\n`);
-                        } else if (lowerInput === 'b') {
+                        } else if (lowerInput === `b`) {
                             mcProcess.stdin.write(`ban ${player.username}\n`);
                         }
 
@@ -3918,23 +4363,27 @@ client.once('clientReady', async () => {
                     return menuMsg.edit(infoText);
                 }
 
-                if (playerMenuState.action === 'INVENTORY') {
-                    if (lowerInput === 'q') {
-                        playerMenuState.action = 'VIEWING';
+                if (playerMenuState.action === `INVENTORY`) {
+                    if (lowerInput === `q`) {
+                        if (inventoryRefreshTimer) {
+                            clearInterval(inventoryRefreshTimer);
+                            inventoryRefreshTimer = null;
+                        }
+                        playerMenuState.action = `VIEWING`;
                         const infoText = await renderPlayerInfo(playerMenuState.selectedPlayer);
                         return menuMsg.edit(infoText);
                     }
                     return;
                 }
 
-                if (lowerInput === 'n') {
+                if (lowerInput === `n`) {
                     playerMenuState.page++;
                     if (playerMenuState.page * 10 >= playerMenuState.players.length) {
                         playerMenuState.page = 0;
                     }
                     return menuMsg.edit(renderPlayerMenu());
                 }
-                if (lowerInput === 'm') {
+                if (lowerInput === `m`) {
                     playerMenuState.page--;
                     if (playerMenuState.page < 0) {
                         playerMenuState.page = Math.max(0, Math.ceil(playerMenuState.players.length / 10) - 1);
@@ -3948,7 +4397,7 @@ client.once('clientReady', async () => {
 
                     if (selectedPlayer) {
                         playerMenuState.selectedPlayer = selectedPlayer;
-                        playerMenuState.action = 'VIEWING';
+                        playerMenuState.action = `VIEWING`;
                         
                         const infoText = await renderPlayerInfo(selectedPlayer);
                         return menuMsg.edit(infoText);
@@ -3957,11 +4406,11 @@ client.once('clientReady', async () => {
                     }
                 }
 
-                const parts = input.split(' ');
+                const parts = input.split(` `);
                 const action = parts[0].toUpperCase();
                 const targetNum = parseInt(parts[1]);
 
-                if (['K', 'B', 'P'].includes(action)) {
+                if ([`K`, `B`, `P`].includes(action)) {
                     if (isNaN(targetNum) || !playerMenuState.players[targetNum - 1]) {
                         playerMenuState.isShowingPopup = true;
                         return menuMsg.edit(safeCodeBlock(`[ Error ]\nInvalid player number.`, 3900, 'ini'));
@@ -3974,7 +4423,7 @@ client.once('clientReady', async () => {
                         return menuMsg.edit(safeCodeBlock(`[ Error ]\nServer is offline. Cannot run commands.`, 3900, 'ini'));
                     }
 
-                    if (action === 'K') {
+                    if (action === `K`) {
                         mcProcess.stdin.write(`kick ${targetPlayer.username}\n`);
                     } else if (action === 'B') {
                         mcProcess.stdin.write(`ban ${targetPlayer.username}\n`);
@@ -4010,44 +4459,256 @@ client.once('clientReady', async () => {
                     return initFileMenu();
                 }
 
+                if (fileEditState.active) {
+                    const lowerInput = input.toLowerCase();
+                    if (fileEditState.mode === `add`) {
+                        if (lowerInput === `q`) {
+                            fileEditState.mode = null;
+                            fileEditState.addKey = null;
+                            fileEditState.error = null;
+                            return menuMsg.edit(renderFileEditor());
+                        }
+
+                        if (fileEditState.addKey === null) {
+                            const trimmed = input.trim();
+                            if (!/^[A-Za-z0-9_\-\,\[\]]+$/.test(trimmed)) {
+                                fileEditState.error = `Invalid key. Use letters, numbers, _-.[]`;
+                                return menuMsg.edit(renderAddKeyMenu());
+                            }
+                            if (fileEditState.entries.some(e => e.key === trimmed)) {
+                                fileEditState.error = `Key already exists: ${trimmed}`;
+                                return menuMsg.edit(renderAddKeyMenu());
+                            }
+                            fileEditState.addKey = trimmed;
+                            fileEditState.error = null;
+                            return menuMsg.edit(renderAddValueMenu());
+                        }
+
+                        try {
+                            const keyPath = parseKeyPath(fileEditState.addKey);
+                            const originalText = fs.readFileSync(fileEditState.filePath, `utf8`);
+                            const newText = addValueToFile(fileEditState.format, originalText, keyPath, input);
+                            fs.writeFileSync(fileEditState.filePath, newText, `utf8`);
+                            fileEditState.entries = parseConfigFile(fileEditState.filename, newText);
+                            fileEditState.notice = `${fileEditState.addKey} added`;
+                            fileEditState.mode = null;
+                            fileEditState.addKey = null;
+                            return menuMsg.edit(renderFileEditor());
+                        } catch(err) {
+                            fileEditState.error = err.message;
+                            return menuMsg.edit(renderAddValueMenu());
+                        }
+                    }
+
+                    if (fileEditState.mode === `delete`) {
+                        if (lowerInput === `q`) {
+                            fileEditState.mode = null;
+                            fileEditState.pendingDelete = null;
+                            fileEditState.error = null;
+                            return menuMsg.edit(renderFileEditor());
+                        }
+
+                        if (lowerInput === `n`) {
+                            const total = Math.max(1, Math.ceil(fileEditState.entries.length/CONFIG_ITEMS_PER_PAGE));
+                            if (fileEditState.page+1<total) fileEditState.page++;
+                            return menuMsg.edit(renderDeleteSelectMenu());
+                        }
+
+                        if (lowerInput === `p`) {
+                            if (fileEditState.page > 0) fileEditState.page--;
+                            return menuMsg.edit(renderDeleteSelectMenu());
+                        }
+
+                        if (fileEditState.pendingDelete === null) {
+                            if (/^\d+$/.test(input)) {
+                                const idx = Number(input)-1;
+                                const start = fileEditState.page*CONFIG_ITEMS_PER_PAGE;
+                                if (idx<start || idx>=start+CONFIG_ITEMS_PER_PAGE) {
+                                    return menuMsg.edit(renderDeleteSelectMenu());
+                                }
+                                const entry = fileEditState.entries[idx];
+                                if (!entry) return menuMsg.edit(renderDeleteSelectMenu());
+                                fileEditState.pendingDelete = entry;
+                                return menuMsg.edit(renderDeleteConfirmMenu(entry));
+                            }
+                            return menuMsg.edit(renderDeleteSelectMenu());
+                        }
+                        
+                        if (lowerInput === `y`) {
+                            try {
+                                const originalText = fs.readFileSync(fileEditState.filePath, `utf8`);
+                                const newText = deleteValueFromFile(
+                                    fileEditState.format,
+                                    originalText,
+                                    fileEditState.pendingDelete.path
+                                );
+                                fs.writeFileSync(fileEditState.filePath, newText, `utf8`);
+                                fileEditState.entries = parseConfigFile(fileEditState.filename, newText);
+                                fileEditState.notice = `${fileEditState.pendingDelete.key} deleted`
+                                fileEditState.mode = null;
+                                fileEditState.pendingDelete = null;
+                                return menuMsg.edit(renderFileEditor());
+                            } catch(err) {
+                                fileEditState.error = err.message;
+                                fileEditState.mode = null;
+                                fileEditState.pendingDelete = null;
+                                return menuMsg.edit(renderFileEditor());
+                            }
+                        } else {
+                            fileEditState.pendingDelete = null;
+                            return menuMsg.edit(renderDeleteSelectMenu());
+                        }
+                    }
+
+                    if (fileEditState.editing) {
+                        if (lowerInput === `q`) {
+                            fileEditState.editing = null;
+                            fileEditState.error = null;
+                            return menuMsg.edit(renderFileEditor());
+                        }
+
+                        const entry = fileEditState.editing;
+                        try {
+                            const coerced = coerceValue(input, entry.value);
+                            const originalText = fs.readFileSync(fileEditState.filePath, `utf8`);
+                            const newText = writeValueToFile(
+                                fileEditState.format,
+                                originalText,
+                                entry.path,
+                                coerced
+                            );
+                            fs.writeFileSync(fileEditState.filePath, newText, `utf8`);
+
+                            fileEditState.entries = parseConfigFile(fileEditState.filename, newText);
+                            fileEditState.editing = null;
+                            fileEditState.error = null;
+                            fileEditState.notice = `${entry.key} updated`;
+                            return menuMsg.edit(renderFileEditor());
+                        } catch(err) {
+                            fileEditState.error = err.message;
+                            return menuMsg.edit(renderEditFieldMenu());
+                        }
+                    }
+
+                    if (lowerInput === `a`) {
+                        fileEditState.mode = `add`;
+                        fileEditState.addKey = null;
+                        fileEditState.error = null;
+                        return menuMsg.edit(renderAddKeyMenu());
+                    }
+
+                    if (lowerInput=== `x`) {
+                        fileEditState.mode = `delete`;
+                        fileEditState.pendingDelete = null;
+                        fileEditState.error = null;
+                        return menuMsg.edit(renderDeleteSelectMenu());
+                    }
+
+                    if (lowerInput === `q`) {
+                        fileEditState.active = false;
+                        loadFiles();
+                        return menuMsg.edit(renderFileMenu());
+                    }
+
+                    if (lowerInput === `n`) {
+                        const total = Math.max(1, Math.ceil(fileEditState.entries.length / CONFIG_ITEMS_PER_PAGE));
+                        if (fileEditState.page+1<total) fileEditState.page++;
+                        return menuMsg.edit(renderFileEditor());
+                    }
+
+                    if (lowerInput === `p`) {
+                        if (fileEditState.page>0) fileEditState.page--;
+                        return menuMsg.edit(renderFileEditor());
+                    }
+
+                    if (/^\d+$/.test(input)) {
+                        const idx = Number(input)-1;
+                        const start = fileEditState.page*CONFIG_ITEMS_PER_PAGE;
+                        if (idx<start || idx>=start+CONFIG_ITEMS_PER_PAGE) {
+                            return menuMsg.edit(renderFileEditor());
+                        }
+
+                        const entry = fileEditState.entries[idx];
+                        if (!entry) return menuMsg.edit(renderFileEditor());
+
+                        fileEditState.editing = {...entry};
+                        fileEditState.error= null;
+                        return menuMsg.edit(renderEditFieldMenu());
+                    }
+                    return menuMsg.edit(renderFileEditor());
+                }
+
                 const serverDir = path.resolve(__dirname, panelConfig.panelServerDirectory);
                 const targetDir = path.join(serverDir, fileMenuState.currentDir);
 
                 if (fileMenuState.pendingDownload) {
-                    // if (firstChar === `E`) {
-                    //     const pending = fileMenuState.pendingDownload;
-                    //     fileMenuState.pendingDownload = null;
-                    //     fileMenuState.isShowingPopup = false;
+                    if (firstChar === `E`) {
+                        const pending = fileMenuState.pendingDownload;
+                        fileMenuState.pendingDownload = null;
+                        fileMenuState.isShowingPopup = false;
 
-                    //     const format = detectConfigFormat(pending.name);
-                    //     if (format === `text`){
-                    //         loadFiles();
-                    //         await menuMsg.edit(safeCodeBlock(
-                    //             `[ Error ]\nThis file's format is not supported. Please download it and edit externally.`, 3900, ini
-                    //         ));
-                    //         return;
-                    //     }
+                        const format = detectConfigFormat(pending.name);
+                        if (format === `text`){
+                            loadFiles();
+                            await menuMsg.edit(safeCodeBlock(
+                                `[ Error ]\nThis file's format is not supported. Please download it and edit externally.`, 3900, `ini`
+                            ));
+                            return;
+                        }
 
-                    //     const serverDir = path.resolve(__dirname, panelConfig.panelServerDirectory);
-                    //     const fullPath = path.join(serverDir, pending.dir, pending.name);
+                        const serverDir = path.resolve(__dirname, panelConfig.panelServerDirectory);
+                        const fullPath = path.join(serverDir, pending.dir, pending.name);
 
-                    //     if (!isPathInside(serverDir, fullPath) || !fs.existsSync(fullPath)) {
-                    //         loadFiles();
-                    //         await menuMsg.edit(safeCodeBlock(`
-                    //             [ Error ]\nFile not found
-                    //         `, 3900, `ini`));
-                    //         return;
-                    //     }
+                        if (!isPathInside(serverDir, fullPath) || !fs.existsSync(fullPath)) {
+                            loadFiles();
+                            await menuMsg.edit(safeCodeBlock(`
+                                [ Error ]\nFile not found`, 3900, `ini`));
+                            return;
+                        }
 
-                    //     let stat;
-                    //     try {stat = fs.statSync(fullPath);} catch {
-                    //         loadFiles();
-                    //         await menuMsg.edit(safeCodeBlock(`[ Error ]\n File could not be read`, 3900, `ini`));
-                    //         return;
-                    //     }
+                        let stat;
+                        try {stat = fs.statSync(fullPath);} catch {
+                            loadFiles();
+                            await menuMsg.edit(safeCodeBlock(`[ Error ]\n File could not be read`, 3900, `ini`));
+                            return;
+                        }
 
-                    //     let entries
-                    // }
+                        if (!stat.isFile()) {
+                            loadFiles();
+                            await menuMsg.edit((safeCodeBlock(`[ Error ]\nNot a file`, 3900, `ini`)));
+                            return;
+                        }
+
+                        if (stat.size > 5*1024*1024) {
+                            loadFiles();
+                            await menuMsg.edit(safeCodeBlock(`[ Error ]\nFile too large for internal editor`, 3900, `ini`));
+                            return;
+                        }
+
+                        let entries;
+                        try {
+                            const content = fs.readFileSync(fullPath, `utf8`);
+                            entries = parseConfigFile(pending.name, content);
+                        } catch(err) {
+                            await menuMsg.edit(safeCodeBlock(`[ Error ]\nFile could not be parsed: ${err.message}`, 3900, `ini`));
+                            return;
+                        }
+
+                        fileEditState = {
+                            active: true,
+                            filename: pending.name,
+                            filePath: fullPath,
+                            format,
+                            entries,
+                            page: 0,
+                            editing: null,
+                            error: null,
+                            notice: null,
+                        };
+
+                        return menuMsg.edit(renderFileEditor());
+                    }
+
                     if (firstChar === `D`) {
                         const pending = fileMenuState.pendingDownload;
                         fileMenuState.pendingDownload = null;
@@ -4373,7 +5034,7 @@ client.once('clientReady', async () => {
 
                     } catch (err) {
                         return menuMsg.edit(
-                            renderConfigEditMenu(file, entry, err.message)
+                            renderEditFieldMenu(file, entry, err.message)
                         );
                     }
                 }
@@ -4717,50 +5378,50 @@ client.once('clientReady', async () => {
                     return Message.reply(lines.join('\n'));
                 }
             }
-        }
 
-        else {
-            if (!syncConfig.syncEnabled) return;
-            if (!syncConfig.chatSyncChannel || Message.channel.id !== syncConfig.chatSyncChannel) return;
+            else {
+                if (!syncConfig.syncEnabled) return;
+                if (!syncConfig.chatSyncChannel || Message.channel.id !== syncConfig.chatSyncChannel) return;
 
-            if (!socketIsOpen()) {
-                return Message.reply(`\`\`\`Your message could not be delivered because the Minecraft server is disconnected. Please try again later or contact the server administrator.\`\`\``);
-            }
-
-            if (!isConnected()) {
-                return Message.reply(`\`\`\`Your message could not be delivered because the connection to the Minecraft server is initializing. Please try again after a few seconds.\`\`\``);
-            }
-
-            if (!canSend(`core:discord_chat`)) {
-                return Message.reply(`\`\`\`Your message could not be delivered because there was an unexpected error. Please contact the server administrator.\`\`\``)
-            }
-
-            let displayName = Message.member ? Message.member.displayName : Message.author.username;
-            if (displayName.length > 16) displayName = displayName.slice(0, 13) + '...';
-
-            let messageText = Message.content;
-
-            if (Message.attachments.size > 0 ) {
-                if (messageText) {
-                    messageText += ` [Sent: ${Message.attachments.first().name}]`;
+                if (!socketIsOpen()) {
+                    return Message.reply(`\`\`\`Your message could not be delivered because the Minecraft server is disconnected. Please try again later or contact the server administrator.\`\`\``);
                 }
 
-                else {
-                    messageText = `[Sent: ${Message.attachments.first().name}]`;
+                if (!isConnected()) {
+                    return Message.reply(`\`\`\`Your message could not be delivered because the connection to the Minecraft server is initializing. Please try again after a few seconds.\`\`\``);
                 }
+
+                if (!canSend(`core:discord_chat`)) {
+                    return Message.reply(`\`\`\`Your message could not be delivered because there was an unexpected error. Please contact the server administrator.\`\`\``)
+                }
+
+                let displayName = Message.member ? Message.member.displayName : Message.author.username;
+                if (displayName.length > 16) displayName = displayName.slice(0, 13) + '...';
+
+                let messageText = Message.content;
+
+                if (Message.attachments.size > 0 ) {
+                    if (messageText) {
+                        messageText += ` [Sent: ${Message.attachments.first().name}]`;
+                    }
+
+                    else {
+                        messageText = `[Sent: ${Message.attachments.first().name}]`;
+                    }
+                }
+
+                const payload = JSON.stringify({
+                    type: 'discord_chat',
+                    username: displayName,
+                    message: messageText
+                });
+
+                wss.clients.forEach((client) => {
+                    if (client.readyState === WebSocket.OPEN) {
+                        client.send(payload);
+                    }
+                });
             }
-
-            const payload = JSON.stringify({
-                type: 'discord_chat',
-                username: displayName,
-                message: messageText
-            });
-
-            wss.clients.forEach((client) => {
-                if (client.readyState === WebSocket.OPEN) {
-                    client.send(payload);
-                }
-            });
         }
     });
 
