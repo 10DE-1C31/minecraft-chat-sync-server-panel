@@ -1,4 +1,4 @@
-const { Client, GatewayIntentBits, Message, ChannelSelectMenuBuilder, ChannelType, ActionRowBuilder, EmbedBuilder, ButtonBuilder, ButtonStyle, messageLink } = require('discord.js');
+const { Client, GatewayIntentBits, ChannelSelectMenuBuilder, ChannelType, ActionRowBuilder, EmbedBuilder, ButtonBuilder, ButtonStyle } = require('discord.js');
 const WebSocket = require(`ws`);
 const fs = require(`fs`);
 const { spawn } = require(`child_process`);
@@ -12,12 +12,9 @@ const sharp = require(`sharp`);
 const archiver = require(`archiver`);
 const archive2 = require(`yauzl`);
 const { finished } = require(`stream/promises`);
-const { features } = require(`process`);
 const crypto = require(`crypto`);
-const { type } = require('os');
 const toml = require(`@iarna/toml`);
 const yaml = require(`js-yaml`);
-const { config } = require('dotenv');
 require(`dotenv`).config();
 
 const defaultChatSyncConfig = {
@@ -103,6 +100,7 @@ const GROUP_VERSIONS = {
 };
 
 const backupRulesDir = path.join(__dirname, `BackupRules`);
+const schedulesDir = path.join(__dirname, `Schedules`);
 
 let consoleLines = [];
 let lastSentConsoleString = "";
@@ -201,6 +199,9 @@ async function panelTick() {
     }
     if (panelConfig.panelPlayersChannelId) {
         await refreshPlayerMenu();
+    }
+    if (panelConfig.panelSchedulesChannelId) {
+        await refreshScheduleMenu();
     }
 }
 
@@ -760,6 +761,347 @@ async function pingServer(host, port = 25565) {
         return { online: false };
     };
 }
+
+
+
+
+// Schedules
+
+
+
+
+let scheduleTickInterval = null
+
+function loadSchedules() {
+    if (!fs.existsSync(schedulesDir)) {
+        fs.mkdirSync(schedulesDir, { recursive: true });
+        return [];
+    }
+
+    const files = fs.readdirSync(schedulesDir).filter(f => f.endsWith(`.json`));
+    const out = [];
+
+    for (const file of files) {
+        try {
+            const data = JSON.parse(fs.readFileSync(path.join(schedulesDir, file), `utf-8`));
+            const id = path.basename(file, `.json`);
+            out.push({ id, ...data });
+        } catch (e) {
+            console.error(`Failed to parse schedule "${file}":`, e.message);
+        }
+    }
+    return out;
+}
+
+function saveSchedule(id, rule) {
+    const filePath = path.join(schedulesDir, `${id}.json`);
+    fs.writeFileSync(filePath, JSON.stringify(rule, null, 2));
+}
+
+function isScheduleDue(rule, now) {
+    if (!rule.enabled) return false;
+
+    const last = Number(rule.lastRun) || 0;
+
+    if (rule.type === `interval`) {
+        const everyMs = Number(rule.everyMinutes) * 60 * 1000;
+        if (!Number.isFinite(everyMs) || everyMs <= 0) return false;
+        return now - last >= everyMs;
+    }
+
+    if (rule.type === `daily`) {
+        const [hh, mm] = String(rule.at || ``).split(`:`).map(Number);
+        if (!Number.isInteger(hh) || !Number.isInteger(mm) ||
+            hh < 0 || hh > 23 || mm < 0 || mm > 59) return false;
+
+        const target = new Date(now);
+        target.setHours(hh, mm, 0, 0);
+
+        if (now < target.getTime()) return false;
+
+        const lastDate = new Date(last);
+        const sameDay =
+            lastDate.getFullYear() === target.getFullYear() &&
+            lastDate.getMonth()    === target.getMonth() &&
+            lastDate.getDate()     === target.getDate();
+
+        return !sameDay;
+    }
+
+    return false;
+}
+
+async function runScheduleTick() {
+    const now = Date.now();
+    const rules = loadSchedules();
+
+    for (const rule of rules) {
+        if (!isScheduleDue(rule, now)) continue;
+        rule.lastRun = now;
+        saveSchedule(rule.id, rule);
+
+        try {
+            await executeScheduleAction(rule);
+            console.log(`Schedule ${rule.id} (${rule.action}) executed`);
+        } catch(err) {
+            console.error(`Schedule ${rule.id} failed to run: `, err);
+        }
+    }
+}
+
+async function executeScheduleAction(rule) {
+    const p = rule.payload || {};
+
+    if (rule.action === `backup`) {
+        if (isBackingUp) throw new Error(`A backup is already running`);
+        if (!p.ruleId) throw new Error(`Missing payload.ruleId`);
+        return createBackup(p.ruleId);
+    }
+
+    else if (rule.action === `command`) {
+        if (!mcProcess) throw new Error(`Server is offline`);
+        if (!mcProcess.stdin || mcProcess.stdin.destroyed) {
+            throw new Error(`Console unavailable`);
+        }
+        mcProcess.stdin.write(`${p.command}\n`);
+        return;
+    }
+
+    else if (rule.action === `start`) {
+        if (mcProcess) throw new Error(`Server already running`);
+        startServer();
+        return;
+    }
+
+    else if (rule.action === `stop`) {
+        if (!mcProcess) throw new Error(`Server already stopped`);
+        stopServer();
+        return;
+    }
+
+    else if (rule.action === `restart`) {
+        if (!mcProcess) throw new Error(`Server not running`);
+        isRestarting = true;
+        stopServer();
+        return;
+    }
+
+    else {
+        throw new Error(`Unknown action: ${rule.action}`);
+    }
+}
+
+let scheduleMenuState = {
+    rules: [],
+    pendingDelete: null,
+    isShowingPopup: false,
+};
+
+let scheduleConfigState = {
+    active: false,
+    step: 0,
+    id: null,
+    name: ``,
+    type: null,
+    everyMinutes: null,
+    at: null,
+    action: null,
+    payload: null,
+};
+
+function formatDuration(ms) {
+    if (!Number.isFinite(ms) || ms < 0) return `now`;
+    const s = Math.floor(ms / 1000);
+    const d = Math.floor(s / 86400);
+    const h = Math.floor((s % 86400) / 3600);
+    const m = Math.floor((s % 3600) / 60);
+    const sec = s % 60;
+
+    if (d > 0) return `${d}d ${h}h`;
+    if (h > 0) return `${h}h ${m}m`;
+    if (m > 0) return `${m}m`;
+    return `${sec}s`
+}
+
+function nextRunIn(rule, now = Date.now()) {
+    if (!rule.enabled) return null;
+    const last = Number(rule.lastRun) || 0;
+
+    if (rule.type === `interval`) {
+    const everyMs = Number(rule.everyMinutes) * 60 * 1000;
+    if (!Number.isFinite(everyMs) || everyMs <= 0) return null;
+    return Math.max(0, last + everyMs - now);
+    }
+
+    if (rule.type === `daily`) {
+        const [hh, mm] = String(rule.at || ``).split(`:`).map(Number);
+        if (!Number.isInteger(hh) || !Number.isInteger(mm)) return null;
+
+        const target = new Date(now);
+        target.setHours(hh, mm, 0, 0);
+
+        if (now >= target.getTime()) {
+             const lastDate = new Date(last);
+            const sameDay =
+                lastDate.getFullYear() === target.getFullYear() &&
+                lastDate.getMonth()    === target.getMonth() &&
+                lastDate.getDate()     === target.getDate();
+            if (!sameDay) return 0;
+            target.setDate(target.getDate() + 1);
+        }
+        return target.getTime() - now;
+    }
+
+    return null;
+}
+
+function renderScheduleMenu() {
+    const rules = scheduleMenuState.rules;
+    let prompt = `[ Schedules ]\n`;
+    prompt += `-------------------------\n`;
+
+    if (rules.length === 0) {
+        prompt += `(No schedules configured)\n`;
+    } else {
+        const now = Date.now();
+        rules.forEach((rule, i) => {
+            const num = String(i + 1).padStart(2, `0`);
+            const state = rule.enabled ? `on` : `off`;
+            const when = nextRunIn(rule, now);
+            const eta = when === null ? `--` : formatDuration(when);
+
+            let desc;
+            if (rule.type === `interval`) {
+                desc = `every ${formatDuration(rule.everyMinutes * 60000)}`;
+            } else {
+                desc = `daily at ${rule.at}`;
+            }
+
+            prompt += `[${num}] ${rule.name}  (${state})\n`;
+            prompt += `     ${desc} | ${rule.action}\n`;
+            prompt += `     Next: ${eta}\n`;
+        });
+    }
+
+    prompt += `\n[C] Create schedule\n`;
+    prompt += `[D<number>] Delete\n`;
+    prompt += `[T<number>] Toggle on/off\n`;
+    prompt += `[R<number>] Run now\n`;
+    return safeCodeBlock(prompt, 3900, `ini`);
+}
+
+function renderScheduleConfigMenu() {
+     const s = scheduleConfigState;
+    let prompt = `[ Create new schedule ]\n`;
+    prompt += `-------------------------\n`;
+
+    if (s.step === 1) {
+        prompt += `Enter a name for this schedule:\n\n`;
+    } else if (s.step === 2) {
+        prompt += `Name: ${s.name}\n\n`;
+        prompt += `Type:\n[1] Interval (every N minutes)\n[2] Daily (at HH:MM)\n\n`;
+    } else if (s.step === 3) {
+        prompt += `Name: ${s.name}\nType: ${s.type}\n\n`;
+        prompt += s.type === `interval`
+            ? `Enter interval in minutes (sorry for inconvenience)\n`
+            : `Enter time to run (24h HH:MM, e.g. 03:00)\n`;
+    } else if (s.step === 4) {
+        prompt += `Name: ${s.name}\nType: ${s.type}\n`;
+        prompt += s.type === `interval`
+            ? `Every: ${s.everyMinutes}m\n\n`
+            : `At: ${s.at}\n\n`;
+        prompt += `Action:\n[1] Backup\n[2] Command\n[3] Restart\n[4] Stop\n[5] Start\n\n`;
+    } else if (s.step === 5) {
+        prompt += `Name: ${s.name}\nAction: ${s.action}\n\n`;
+        if (s.action === `backup`) {
+            const rules = loadBackupRules();
+            if (rules.length === 0) {
+                prompt += `No backup rules exist. Create one in #backups first.\n\n[Q] Cancel`;
+                return safeCodeBlock(prompt, 2000, `ini`);
+            }
+            prompt += `Select backup rule?\n`;
+            rules.forEach((r, i) => {
+                prompt += `[${i + 1}] ${r.name}\n`;
+            });
+            prompt += `\n[Q] Cancel`;
+            return safeCodeBlock(prompt, 2000, `ini`);
+        }
+
+        if (s.action === `command`) {
+            prompt += `Command to send to the server console:\n`;
+            prompt += `(e.g. say Restarting in 5 minutes)\n\n[Q] Cancel`;
+            return safeCodeBlock(prompt, 2000, `ini`);
+        }
+        prompt += `No extra input is needed.\n\n[Y] Confirm | [Q] Cancel`;
+        return safeCodeBlock(prompt, 2000, `ini`);
+    } else if (s.step === 6) {
+        prompt += `Name: ${s.name}\nType: ${s.type}\n`;
+        prompt += s.type === `interval`
+            ? `Every: ${s.everyMinutes}m\n`
+            : `At: ${s.at}\n`;
+        prompt += `Action: ${s.action}\n`;
+        if (s.payload) prompt += `Payload: ${JSON.stringify(s.payload)}\n`;
+        prompt += `\n[Y] Confirm | [Q] Cancel`;
+    }
+
+    return safeCodeBlock(prompt, 2000, `ini`);
+}
+
+function resetScheduleConfigState() {
+    scheduleConfigState = {
+        active: false,
+        step: 0,
+        id: null,
+        name: ``,
+        type: null,
+        everyMinutes: null,
+        at: null,
+        action: null,
+        payload: null,
+    };
+}
+
+async function initScheduleMenu() {
+    if (!panelConfig.panelSchedulesChannelId) return;
+    const channel = client.channels.cache.get(panelConfig.panelSchedulesChannelId);
+    if (!channel) return;
+
+    scheduleMenuState.rules = loadSchedules();
+
+    try {
+        if (panelConfig.panelSchedulesMessageId) {
+            const msg = await channel.messages.fetch(panelConfig.panelSchedulesMessageId).catch(() => null);
+            if (msg) {
+                await msg.edit(renderScheduleMenu());
+                return;
+            }
+        }
+        const newMsg = await channel.send(renderScheduleMenu());
+        panelConfig.panelSchedulesMessageId = newMsg.id;
+        savePanelConfig();
+    } catch (err) {
+        console.error(`Failed to send schedule menu:`, err);
+    }
+}
+
+async function refreshScheduleMenu() {
+    if (!panelConfig.panelSchedulesChannelId || !panelConfig.panelSchedulesMessageId) return;
+    if (scheduleConfigState.active) return;
+    if (scheduleMenuState.pendingDelete || scheduleMenuState.isShowingPopup) return;
+
+    const channel = client.channels.cache.get(panelConfig.panelSchedulesChannelId);
+    if (!channel) return;
+
+    const menuMsg = await channel.messages.fetch(panelConfig.panelSchedulesMessageId).catch(() => null);
+    if (!menuMsg) return;
+
+    scheduleMenuState.rules = loadSchedules();
+    const newText = renderScheduleMenu();
+    if (menuMsg.content !== newText) {
+        await menuMsg.edit(newText).catch(() => {});
+    }
+}
+
 
 
 
@@ -3469,7 +3811,10 @@ client.once('clientReady', async () => {
     initPlayerMenu();
     initBackupMenu();
     initConfigMenu();
+    initScheduleMenu();
     setTimeout(updateDashboard, panelConfig.panelTickInterval*1000);
+    if (scheduleTickInterval) clearInterval(scheduleTickInterval);
+    scheduleTickInterval = setInterval(runScheduleTick, 10_000);
 
     const cacheChannel = client.channels.cache.get(panelConfig.panelChatSyncCacheChannelId);
     if (cacheChannel) {
@@ -3718,6 +4063,7 @@ client.once('clientReady', async () => {
                         try { await initBackupMenu(); } catch (e) { console.error(e); }
                         try { await initConfigMenu(); } catch (e) { console.error(e); }
                         try { await updateDashboard(); } catch (e) { console.error(e); }
+                        try { await initScheduleMenu(); } catch (e) { console.error(e); }
 
                         return Message.channel.send(
                             `\`\`\`[ Info ] Server management panel configured successfully!\n` +
@@ -3835,6 +4181,220 @@ client.once('clientReady', async () => {
                 }
                 return;
             }
+
+            if (Message.channelId === panelConfig.panelSchedulesChannelId) {
+                const input = Message.content.trim();
+                const lowerInput = input.toLowerCase();
+                const firstChar = input.charAt(0).toUpperCase();
+
+                await Message.delete().catch(() => {});
+
+                if (!panelConfig.panelSchedulesMessageId) return;
+                const channel = client.channels.cache.get(panelConfig.panelSchedulesChannelId);
+                const menuMsg = await channel.messages.fetch(panelConfig.panelSchedulesMessageId).catch(() => null);
+
+                if (!menuMsg) {
+                    panelConfig.panelSchedulesMessageId = ``;
+                    savePanelConfig();
+                    return initScheduleMenu();
+                }
+
+                if (scheduleConfigState.active) {
+                    if (lowerInput === `q`) {
+                        resetScheduleConfigState();
+                        return menuMsg.edit(renderScheduleMenu());
+                    }
+
+                    const s = scheduleConfigState;
+
+                    if (s.step === 1) {
+                        s.name = input;
+                        s.step = 2;
+                        return menuMsg.edit(renderScheduleConfigMenu());
+                    }
+
+                    if (s.step === 2) {
+                        if (input === `1`) s.type = `interval`;
+                        else if (input === `2`) s.type = `daily`;
+                        else return menuMsg.edit(renderScheduleConfigMenu());
+                        s.step = 3;
+                        return menuMsg.edit(renderScheduleConfigMenu());
+                    }
+
+                    if (s.step === 3) {
+                        if (s.type === `interval`) {
+                            const n = Number(input);
+                            if (!Number.isSafeInteger(n) || n <= 0) {
+                                return menuMsg.edit(safeCodeBlock(`[ ERROR ]\nEnter a whole number of minutes > 0.`, 2000, `ini`));
+                            }
+                            s.everyMinutes = n;
+                        } else {
+                            const m = input.match(/^(\d{1,2}):(\d{2})$/);
+                            if (!m || Number(m[1]) > 23 || Number(m[2]) > 59) {
+                                return menuMsg.edit(safeCodeBlock(`[ ERROR ]\nUse 24h HH:MM, e.g. 03:00`, 2000, `ini`));
+                            }
+                            s.at = `${m[1].padStart(2, `0`)}:${m[2]}`;
+                        }
+                        s.step = 4;
+                        return menuMsg.edit(renderScheduleConfigMenu());
+                    }
+
+                    if (s.step === 4) {
+                        const map = { '1': 'backup', '2': 'command', '3': 'restart', '4': 'stop', '5': 'start' };
+                        if (!map[input]) return menuMsg.edit(renderScheduleConfigMenu());
+                        s.action = map[input];
+                        s.step = 5;
+                        return menuMsg.edit(renderScheduleConfigMenu());
+                    }
+
+                    if (s.step === 5) {
+                        if (s.action === `backup`) {
+                            const rules = loadBackupRules();
+                            const idx = Number(input) - 1;
+                            if (!rules[idx]) {
+                                return menuMsg.edit(safeCodeBlock(`[ ERROR ]\nInvalid backup rule number.`, 2000, `ini`));
+                            }
+                            s.payload = { ruleId: rules[idx].id };
+                            s.step = 6;
+                            return menuMsg.edit(renderScheduleConfigMenu());
+                        }
+
+                        if (s.action === `command`) {
+                            if (!input) return menuMsg.edit(renderScheduleConfigMenu());
+                            s.payload = { command: input };
+                            s.step = 6;
+                            return menuMsg.edit(renderScheduleConfigMenu());
+                        }
+
+                        s.payload = null;
+                        s.step = 6;
+                        return menuMsg.edit(renderScheduleConfigMenu());
+                    }
+
+                    if (s.step === 6) {
+                        if (firstChar === `Y`) {
+                            const id = s.name.trim().toLowerCase()
+                                .replace(/\s+/g, `_`)
+                                .replace(/[^a-z0-9_-]/g, ``);
+
+                            if (!id) {
+                                return menuMsg.edit(safeCodeBlock(`[ ERROR ]\nInvalid name.`, 2000, `ini`));
+                            }
+
+                            const filePath = path.join(schedulesDir, `${id}.json`);
+                            if (fs.existsSync(filePath)) {
+                                return menuMsg.edit(safeCodeBlock(`[ ERROR ]\nA schedule with that name already exists.`, 2000, `ini`));
+                            }
+
+                            const rule = {
+                                name: s.name,
+                                enabled: true,
+                                type: s.type,
+                                ...(s.type === `interval`
+                                    ? { everyMinutes: s.everyMinutes }
+                                    : { at: s.at }),
+                                action: s.action,
+                                payload: s.payload || {},
+                                lastRun: 0,
+                            };
+
+                            if (!fs.existsSync(schedulesDir)) {
+                                fs.mkdirSync(schedulesDir, { recursive: true });
+                            }
+                            fs.writeFileSync(filePath, JSON.stringify(rule, null, 2));
+
+                            resetScheduleConfigState();
+                            scheduleMenuState.rules = loadSchedules();
+                            return menuMsg.edit(renderScheduleMenu());
+                        }
+
+                        if (firstChar === `N` || firstChar === `Q`) {
+                            resetScheduleConfigState();
+                            return menuMsg.edit(renderScheduleMenu());
+                        }
+                        return menuMsg.edit(renderScheduleConfigMenu());
+                    }
+                    return;
+                }
+
+                if (lowerInput === `c`) {
+                    scheduleConfigState = {
+                        active: true, step: 1, id: null, name: ``,
+                        type: null, everyMinutes: null, at: null,
+                        action: null, payload: null,
+                    };
+                    return menuMsg.edit(renderScheduleConfigMenu());
+                }
+
+                const delMatch = input.match(/^d(\d+)$/i);
+                if (delMatch) {
+                    scheduleMenuState.rules = loadSchedules();
+                    const rule = scheduleMenuState.rules[Number(delMatch[1]) - 1];
+                    if (!rule) {
+                        return menuMsg.edit(safeCodeBlock(`[ ERROR ]\nInvalid schedule number.`, 2000, `ini`));
+                    }
+                    scheduleMenuState.pendingDelete = rule;
+                    scheduleMenuState.isShowingPopup = true;
+                    return menuMsg.edit(safeCodeBlock(
+                        `[ Confirm delete ]\n------------------------\n` +
+                        `Delete schedule "${rule.name}"?\n\n[Y/n]`,
+                        2000, `ini`
+                    ));
+                }
+
+                if (scheduleMenuState.pendingDelete) {
+                    if (firstChar === `Y`) {
+                        const rule = scheduleMenuState.pendingDelete;
+                        try {
+                            fs.unlinkSync(path.join(schedulesDir, `${rule.id}.json`));
+                        } catch (e) { /* ignore */ }
+                        scheduleMenuState.pendingDelete = null;
+                        scheduleMenuState.isShowingPopup = false;
+                        scheduleMenuState.rules = loadSchedules();
+                        return menuMsg.edit(renderScheduleMenu());
+                    }
+                    if (firstChar === `N` || firstChar === `Q`) {
+                        scheduleMenuState.pendingDelete = null;
+                        scheduleMenuState.isShowingPopup = false;
+                        return menuMsg.edit(renderScheduleMenu());
+                    }
+                    return;
+                }
+
+                if (scheduleMenuState.isShowingPopup) {
+                    scheduleMenuState.isShowingPopup = false;
+                    return menuMsg.edit(renderScheduleMenu());
+                }
+
+                const toggleMatch = input.match(/^t(\d+)$/i);
+                if (toggleMatch) {
+                    scheduleMenuState.rules = loadSchedules();
+                    const rule = scheduleMenuState.rules[Number(toggleMatch[1]) - 1];
+                    if (rule) {
+                        rule.enabled = !rule.enabled;
+                        saveSchedule(rule.id, rule);
+                        scheduleMenuState.rules = loadSchedules();
+                    }
+                    return menuMsg.edit(renderScheduleMenu());
+                }
+
+                const runMatch = input.match(/^r(\d+)$/i);
+                if (runMatch) {
+                    scheduleMenuState.rules = loadSchedules();
+                    const rule = scheduleMenuState.rules[Number(runMatch[1]) - 1];
+                    if (rule) {
+                        executeScheduleAction(rule).catch(err => {
+                            console.error(`[Schedule] manual run failed:`, err);
+                        });
+                        scheduleMenuState.isShowingPopup = true;
+                        await menuMsg.edit(safeCodeBlock(
+                            `[ Schedule ]\nRunning "${rule.name}"...\n\nSend any message to return.`,
+                            2000, `ini`
+                        ));
+                    }
+                    return;
+                }
+            }                              
 
             if (Message.channelId === panelConfig.panelBackupsChannelId) {
                 const input = Message.content.trim();
