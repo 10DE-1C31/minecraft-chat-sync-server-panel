@@ -1,4 +1,14 @@
 # Minecraft Chat Sync + Server Panel
+
+Watch these videos to see the features!
+(in chronological order from most recent to least recent)
+Eighth week: https://videy.co/v/?id=WRAd9R651&utm_source=copy&utm_medium=organic
+Seventh week: https://videy.co/v/?id=7MMLTqHF1&utm_source=copy&utm_medium=organic
+Sixth week: https://videy.co/v/?id=GYwbd1Rk1&utm_source=copy&utm_medium=organic
+Fifth week: https://videy.co/v/?id=C5YVo8Ps1&utm_source=copy&utm_medium=organic
+Fourth week: https://videy.co/v/?id=MfWEagGg1&utm_source=copy&utm_medium=organic
+Third week: https://videy.co/v/?id=tiEdVNu41&utm_source=copy&utm_medium=organic
+Second week: https://videy.co/v/?id=0V2m5QeU1&utm_source=copy&utm_medium=organic
 ## Features
 - **Bidirectional chat sync** Messages in Minecraft show in a specified Discord channel, and messages in this Discord channel show in Minecraft server chat
 - **Server event forwarding** Forwards server events such as player join/leave, death messages, and advancements
