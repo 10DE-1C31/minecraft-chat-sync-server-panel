@@ -6,16 +6,16 @@
 - **WebSocket connection** Lower latency, better performance , and universal compatibility compared to RCON or reading `latest.log`
 - **CORRECT LOOKING PLAYER HEADS IN DISCORD!** The problem with many other chat sync bots is that the head image gets its corners cropped off by Discord. This solution uses local image editing to add padding to the edges of the head.
 - **Head image caching** Caches head image of the 100 most recent players for faster loading and less API calls.
-- **Server start/stop/restart controls** For server management, this is WIP
-- **Server console in Discord** Server management, this is also WIP
-- **File browser in Discord** For Minecraft server files, folder browsing works, rename/delete works, uploading/downloading files does not yet
+- **Server start/stop/restart controls** For server management, this is experimental.
+- **Server console in Discord** Server management, this is also experimental.
+- **File browser in Discord** For Minecraft server files, folder browsing works, rename/delete works, uploading/downloading files now works, but the edit function still does not work. This is experimental.
 ## Requirements
-- Minecraft Java 1.21.1 (will port to other versions)
-- NeoForge 21.1.250 (will port to other loaders)
-- Fairly recent version of Node.js
+- Minecraft Java 1.21.1 (will port to other versions later)
+- NeoForge 21.1.250 (will port to other loaders later)
+- Fairly recent version of Node.js (Node.js 20 or later will work)
 ## Installation
 1. Download and extract `discord.zip`
-2. Download and add the `.jar` file to the server's mods folder
+2. Download and add `ChatSync.jar` to the Minecraft server's mods folder
 3. Register a bot user at https://discord.com/developers/applications
 4. In the discord folder, add the bot token to `.env` after `DISCORD_TOKEN=`
 5. In the discord folder, open a terminal and run `npm install` to install required packages and `node discord.js` to run the bot
